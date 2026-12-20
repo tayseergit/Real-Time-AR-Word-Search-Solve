@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 
 from .debug import PreprocessControls
+from .grid import detect_grid, draw_grid_overlay, draw_warped_grid
 from .preprocess import preprocess
 from .profiler import Profiler
 from .settings import PreprocessSettings, load_latest_settings
@@ -51,7 +52,7 @@ def main():
     parser.add_argument("--source", default="0",
                         help="camera index, video file or image folder")
     parser.add_argument("--words", help="words file (used later)")
-    parser.add_argument("--level", choices=("t1",), default="t1",
+    parser.add_argument("--level", choices=("t1", "t2"), default="t1",
                         help="last processing stage to run")
     parser.add_argument("--debug", action="store_true",
                         help="show live T1 preprocessing controls")
@@ -92,7 +93,7 @@ def main():
                     settings = controls.read()
 
                 with profiler.stage("preprocess"):
-                    _, binary, _ = preprocess(
+                    _, binary, scale = preprocess(
                         frame, width=settings.width,
                         block_size=settings.block_size, c=settings.c,
                         filter_name=settings.filter_name,
@@ -101,11 +102,18 @@ def main():
                         threshold=settings.threshold,
                     )
 
+                grid = None
+                if args.level == "t2":
+                    with profiler.stage("grid"):
+                        grid = detect_grid(frame, binary, scale)
+
                 with profiler.stage("draw"):
                     view = frame.copy()  # keep the original clean
+                    if args.level == "t2":
+                        draw_grid_overlay(view, grid)
                     draw_stats(view, profiler.report())
                     if args.debug:
-                        cv2.putText(view, f"T1  {settings.filter_name} "
+                        cv2.putText(view, f"{args.level.upper()}  {settings.filter_name} "
                                     f"k={settings.kernel_size}  "
                                     f"{settings.threshold}  "
                                     f"width={settings.width}  "
@@ -114,6 +122,8 @@ def main():
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                     cv2.imshow(WINDOW, view)
                     cv2.imshow("Binary", binary)
+                    if args.level == "t2" and grid is not None:
+                        cv2.imshow("Warped Grid", draw_warped_grid(grid))
 
             key = cv2.waitKey(30 if paused else delay) & 0xFF
             if key == ord("q"):

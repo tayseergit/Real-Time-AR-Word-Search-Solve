@@ -15,3 +15,15 @@
   and settings in a CSV file.
 - AI assistance: added an option to load the most recently saved manual T1
   settings when starting the live camera test.
+
+## T2
+
+- AI assistance: designed and implemented `ar_wordsearch/grid.py` for convex
+  quadrilateral candidate extraction, projection-profile grid scoring and
+  row/column counting (8x8 to 16x16, plus internal grid-line detection),
+  consistent corner ordering, sub-pixel corner refinement (`cornerSubPix`),
+  square-cell perspective warping with forward/inverse homographies, 8-neighbor
+  cell mapping, and non-grid frame rejection.
+- Accepted: downscaled detection paired with full-resolution corner refinement
+  and warping; CLI integration via `--level t2` and unit tests in
+  `tests/test_grid.py`.
