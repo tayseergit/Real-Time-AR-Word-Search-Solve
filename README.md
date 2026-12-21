@@ -63,4 +63,90 @@ python -m ar_wordsearch.experiments --source snapshots --batch
 
 يطبّق هذا الأمر المرشحات الثلاثة والعتبتين على كل صورة في حالات الصورة الأصلية، والضجيج المصطنع، وطمس الحركة المصطنع. يحفظ PSNR ووسيط الزمن عبر ثلاث تشغيلات في `results/t1/comparison.csv`. يعيد التشغيل كتابة هذا الملف. القيم الافتراضية هي `--noise-sigma 20` و`--motion-length 9` و`--motion-angle 0`، ويمكن تغييرها في الأمر.
 
-لاختبار T1 على كاميرا حية، ضع الورقة في وسط المربع وجرّب مسافات ودورانات وإضاءات مختلفة. راقب وضوح الحروف في `Binary` وFPS على الفيديو، واحفظ لقطات تمثل الحالات التي تريد مراجعتها. خيار `--level` يقبل `t1` حاليًا، وستُضاف المستويات اللاحقة عند تنفيذ T2 إلى T5.
+لاختبار T1 على كاميرا حية، ضع الورقة في وسط المربع وجرّب مسافات ودورانات وإضاءات مختلفة. راقب وضوح الحروف في `Binary` وFPS على الفيديو، واحفظ لقطات تمثل الحالات التي تريد مراجعتها. خيار `--level` يقبل `t1` و`t2` و`t3` و`t4` و`t5` (الافتراضي الآن هو `t5` للتطبيق المتكامل).
+
+## تشغيل مرحلة T2 (كشف الشبكة والتحويل المنظوري)
+
+```bat
+python -m ar_wordsearch --source 0 --level t2
+```
+
+أو على مجلد الصور/الأمثلة:
+
+```bat
+python -m ar_wordsearch --source data --level t2
+```
+
+تعرض T2 الزوايا الأربع المرتّبة (`1:TL` إلى `4:BL`) ومراكز الخلايا على الفيديو الأصلي، وتفتح نافذة `Warped Grid` للشبكة المستقيمة بخلايا مربعة، وتعرض `No grid detected` عند عدم وجود شبكة صالحة.
+
+لتشغيل اختبارات الوحدة (Unit Tests):
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+## تشغيل مرحلة T3 (قراءة الحروف ومحرك البحث)
+
+```bat
+python -m ar_wordsearch --source data --words data/words.txt --level t3
+```
+
+أو على الكاميرا الحية:
+
+```bat
+python -m ar_wordsearch --source 0 --words data/words.txt --level t3
+```
+
+تقرأ T3 كل خلية باستعمال `Connected Components` و`Template Matching` (4 خطوط OpenCV مع ميزات هندسية ثانوية مثل عدد الثقوب ونسبة الأبعاد والتناظر)، وتعيد أفضل 3 مرشحين لكل خلية، وتختار اتجاه الشبكة من الدورانات الأربعة بناءً على عدد الكلمات المكتشفة في الاتجاهات الثمانية (بحث دقيق ثم بحث متسامح للخلايا منخفضة الثقة).
+
+لتشغيل تقييم T3 وتوليد `Confusion Matrix` وتحليل الأخطاء في `results/t3/`:
+
+```bat
+python -m ar_wordsearch.eval_t3
+```
+
+## تشغيل مرحلة T4 (التتبّع والمتانة)
+
+```bat
+python -m ar_wordsearch --source 0 --words data/words.txt --level t4
+```
+
+أو على مجلد الصور/الأمثلة:
+
+```bat
+python -m ar_wordsearch --source data --words data/words.txt --level t4
+```
+
+تنظّم T4 عمل النظام في خمس حالات صريحة تُعرض على الشاشة (`SEARCH → LOCK → READ → TRACK → LOST`)، وتتبع الورقة باستعمال `Lucas-Kanade Optical Flow + RANSAC Homography` دون إعادة الكشف الكامل أو القراءة في كل إطار (مع التصويت الزمني، ورفض `Motion Blur`، وتطبيع الإضاءة بـ `Background Normalization + CLAHE`، وتحمّل `Occlusion` حتى 25%+، وكشف استبدال الورقة). اضغط `r` لإعادة تعيين التتبّع يدوياً إلى `SEARCH`.
+
+لتشغيل تجارب وقياسات T4 وحفظها في `results/t4/`:
+
+```bat
+python -m ar_wordsearch.eval_t4
+```
+
+## تشغيل التطبيق المتكامل T5 (الواقع المعزز النهائي)
+
+```bat
+python -m ar_wordsearch --source 0 --words data/words.txt
+```
+
+أو على مجلد الصور/الأمثلة أو ملف فيديو:
+
+```bat
+python -m ar_wordsearch --source data --words data/words.txt
+```
+
+الخيارات والمفاتيح في الوضع النهائي (`--level t5` هو الافتراضي):
+
+- `--mirror` لعكس صورة الكاميرا أفقياً عند استخدام كاميرات ويب تعكس الصورة.
+- `--debug` لإظهار النوافذ التشخيصية (`Binary` و`Warped Grid`) وتفاصيل التتبّع وشرائط ضبط T1.
+- `d` لتبديل وضع الـ Debug أثناء التشغيل.
+- `r` لإعادة تعيين التتبّع ومنعّم الـ Pose إلى `SEARCH`.
+- `p` للإيقاف المؤقت، `s` لحفظ لقطة، `q` للخروج.
+
+لتشغيل تقييم T5 وحفظ النتائج وصور العرض التوضيحية في `results/t5/`:
+
+```bat
+python -m ar_wordsearch.eval_t5
+```
