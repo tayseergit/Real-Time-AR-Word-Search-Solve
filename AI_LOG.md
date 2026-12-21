@@ -27,3 +27,25 @@
 - Accepted: downscaled detection paired with full-resolution corner refinement
   and warping; CLI integration via `--level t2` and unit tests in
   `tests/test_grid.py`.
+
+## T3
+
+- AI assistance: designed and implemented `ar_wordsearch/ocr.py` (Connected
+  Components cell segmentation, aspect-ratio-preserving normalization, 4-font
+  OpenCV `TemplateBank` with exact vectorized `TM_CCOEFF_NORMED` NCC, top-3
+  candidates per cell, and secondary geometric features: hole count, aspect
+  ratio, left-right symmetry, corner ink, width ratios, and crossbar cues),
+  `ar_wordsearch/search.py` (8-direction exact search with repeat/intersection/
+  palindrome handling, confidence-gated tolerant search with false-positive
+  guards, 4-way orientation selection by words found, and coordinate unrotation),
+  `ar_wordsearch/eval_t3.py` (26x26 confusion matrices, before/after ablation,
+  error analysis, and 4-rotation benchmarks), CLI integration (`--level t3`),
+  and `tests/test_t3.py`.
+- Accepted: calibrated secondary feature rules (using left-right symmetry and
+  left-corner ink for O/D and N/H, and bottom/top width ratio for serifed I vs T)
+  that improved clean accuracy from 95.49% to 100.00% (244/244) and degraded
+  accuracy from 95.14% to 97.92% while achieving ~44ms per grid read.
+- Rejected: initial naive left-edge straightness threshold and unconditional
+  wide-I penalty that hurt accuracy on bold O and serifed monospace I; also
+  replaced slow per-template Python loop calls with mathematically identical
+  vectorized NCC verified against `cv2.matchTemplate`.

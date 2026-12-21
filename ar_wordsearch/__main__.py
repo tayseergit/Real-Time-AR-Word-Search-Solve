@@ -8,8 +8,10 @@ import cv2
 
 from .debug import PreprocessControls
 from .grid import detect_grid, draw_grid_overlay, draw_warped_grid
+from .ocr import TemplateBank
 from .preprocess import preprocess
 from .profiler import Profiler
+from .search import draw_t3_warped, load_words, solve_grid_with_orientation
 from .settings import PreprocessSettings, load_latest_settings
 from .source import VideoSource
 
@@ -51,8 +53,8 @@ def main():
     parser = argparse.ArgumentParser(prog="ar_wordsearch")
     parser.add_argument("--source", default="0",
                         help="camera index, video file or image folder")
-    parser.add_argument("--words", help="words file (used later)")
-    parser.add_argument("--level", choices=("t1", "t2"), default="t1",
+    parser.add_argument("--words", help="path to words text file (used in t3+)")
+    parser.add_argument("--level", choices=("t1", "t2", "t3"), default="t1",
                         help="last processing stage to run")
     parser.add_argument("--debug", action="store_true",
                         help="show live T1 preprocessing controls")
@@ -71,6 +73,22 @@ def main():
     video = VideoSource(args.source)
     profiler = Profiler()
     controls = PreprocessControls(settings) if args.debug else None
+    template_bank = TemplateBank() if args.level == "t3" else None
+    words = []
+    if args.level == "t3":
+        if args.words is not None:
+            words_path = Path(args.words)
+            if not words_path.is_file():
+                parser.error(f"Words file not found: {args.words}")
+            words = load_words(words_path)
+            print(f"Loaded {len(words)} words from {words_path}")
+        else:
+            default_words = Path("data/words.txt")
+            if default_words.is_file():
+                words = load_words(default_words)
+                print(f"Loaded {len(words)} words from {default_words}")
+            else:
+                print(f"Warning: default words file not found ({default_words}); running OCR without word list.")
     delay = 500 if video.images else 1
     paused = False
     frame = None
@@ -103,14 +121,29 @@ def main():
                     )
 
                 grid = None
-                if args.level == "t2":
+                t3_result = None
+                if args.level in ("t2", "t3"):
                     with profiler.stage("grid"):
                         grid = detect_grid(frame, binary, scale)
+                if args.level == "t3" and grid is not None and template_bank is not None:
+                    with profiler.stage("t3"):
+                        t3_result = solve_grid_with_orientation(
+                            grid, words, template_bank, use_secondary_features=True
+                        )
 
                 with profiler.stage("draw"):
                     view = frame.copy()  # keep the original clean
-                    if args.level == "t2":
+                    if args.level in ("t2", "t3"):
                         draw_grid_overlay(view, grid)
+                    if args.level == "t3" and t3_result is not None:
+                        cv2.putText(
+                            view,
+                            f"T3 rot={t3_result.rotation_deg}deg  "
+                            f"found={t3_result.found_count}/{len(words)} "
+                            f"(exact={t3_result.exact_count})",
+                            (10, view.shape[0] - 42),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2,
+                        )
                     draw_stats(view, profiler.report())
                     if args.debug:
                         cv2.putText(view, f"{args.level.upper()}  {settings.filter_name} "
@@ -124,6 +157,8 @@ def main():
                     cv2.imshow("Binary", binary)
                     if args.level == "t2" and grid is not None:
                         cv2.imshow("Warped Grid", draw_warped_grid(grid))
+                    elif args.level == "t3" and grid is not None and t3_result is not None:
+                        cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
 
             key = cv2.waitKey(30 if paused else delay) & 0xFF
             if key == ord("q"):
