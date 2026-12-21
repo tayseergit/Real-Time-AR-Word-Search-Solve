@@ -14,6 +14,7 @@ from .profiler import Profiler
 from .search import draw_t3_warped, load_words, solve_grid_with_orientation
 from .settings import PreprocessSettings, load_latest_settings
 from .source import VideoSource
+from .tracking import GridTracker, TrackerConfig, draw_t4_hud
 
 WINDOW = "AR Word Search"
 SNAPSHOTS = Path("snapshots")
@@ -54,7 +55,7 @@ def main():
     parser.add_argument("--source", default="0",
                         help="camera index, video file or image folder")
     parser.add_argument("--words", help="path to words text file (used in t3+)")
-    parser.add_argument("--level", choices=("t1", "t2", "t3"), default="t1",
+    parser.add_argument("--level", choices=("t1", "t2", "t3", "t4"), default="t1",
                         help="last processing stage to run")
     parser.add_argument("--debug", action="store_true",
                         help="show live T1 preprocessing controls")
@@ -73,9 +74,9 @@ def main():
     video = VideoSource(args.source)
     profiler = Profiler()
     controls = PreprocessControls(settings) if args.debug else None
-    template_bank = TemplateBank() if args.level == "t3" else None
+    template_bank = TemplateBank() if args.level in ("t3", "t4") else None
     words = []
-    if args.level == "t3":
+    if args.level in ("t3", "t4"):
         if args.words is not None:
             words_path = Path(args.words)
             if not words_path.is_file():
@@ -89,6 +90,14 @@ def main():
                 print(f"Loaded {len(words)} words from {default_words}")
             else:
                 print(f"Warning: default words file not found ({default_words}); running OCR without word list.")
+    tracker = None
+    if args.level == "t4":
+        cfg = (
+            TrackerConfig(lock_frames=1, vote_frames=1)
+            if video.images
+            else TrackerConfig()
+        )
+        tracker = GridTracker(words, bank=template_bank, config=cfg)
     delay = 500 if video.images else 1
     paused = False
     frame = None
@@ -122,6 +131,7 @@ def main():
 
                 grid = None
                 t3_result = None
+                t4_result = None
                 if args.level in ("t2", "t3"):
                     with profiler.stage("grid"):
                         grid = detect_grid(frame, binary, scale)
@@ -130,6 +140,13 @@ def main():
                         t3_result = solve_grid_with_orientation(
                             grid, words, template_bank, use_secondary_features=True
                         )
+                elif args.level == "t4" and tracker is not None:
+                    if video.images and not paused:
+                        tracker.reset()
+                    with profiler.stage("t4"):
+                        t4_result = tracker.update(frame, binary, scale, settings=settings)
+                        grid = t4_result.grid
+                        t3_result = t4_result.t3_result
 
                 with profiler.stage("draw"):
                     view = frame.copy()  # keep the original clean
@@ -144,6 +161,8 @@ def main():
                             (10, view.shape[0] - 42),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2,
                         )
+                    elif args.level == "t4" and t4_result is not None and tracker is not None:
+                        draw_t4_hud(view, t4_result, tracker)
                     draw_stats(view, profiler.report())
                     if args.debug:
                         cv2.putText(view, f"{args.level.upper()}  {settings.filter_name} "
@@ -157,7 +176,7 @@ def main():
                     cv2.imshow("Binary", binary)
                     if args.level == "t2" and grid is not None:
                         cv2.imshow("Warped Grid", draw_warped_grid(grid))
-                    elif args.level == "t3" and grid is not None and t3_result is not None:
+                    elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
                         cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
 
             key = cv2.waitKey(30 if paused else delay) & 0xFF
@@ -166,6 +185,9 @@ def main():
             elif key == ord("p"):
                 paused = not paused
                 profiler.skip()
+            elif key == ord("r") and tracker is not None:
+                tracker.reset()
+                print("Tracker reset to SEARCH")
             elif key == ord("s"):
                 if frame is not None:
                     save_snapshot(frame, binary if args.debug else None,

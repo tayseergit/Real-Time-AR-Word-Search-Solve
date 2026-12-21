@@ -63,7 +63,7 @@ python -m ar_wordsearch.experiments --source snapshots --batch
 
 يطبّق هذا الأمر المرشحات الثلاثة والعتبتين على كل صورة في حالات الصورة الأصلية، والضجيج المصطنع، وطمس الحركة المصطنع. يحفظ PSNR ووسيط الزمن عبر ثلاث تشغيلات في `results/t1/comparison.csv`. يعيد التشغيل كتابة هذا الملف. القيم الافتراضية هي `--noise-sigma 20` و`--motion-length 9` و`--motion-angle 0`، ويمكن تغييرها في الأمر.
 
-لاختبار T1 على كاميرا حية، ضع الورقة في وسط المربع وجرّب مسافات ودورانات وإضاءات مختلفة. راقب وضوح الحروف في `Binary` وFPS على الفيديو، واحفظ لقطات تمثل الحالات التي تريد مراجعتها. خيار `--level` يقبل `t1` و`t2` و`t3` حاليًا، وستُضاف المستويات اللاحقة عند تنفيذ T4 وT5.
+لاختبار T1 على كاميرا حية، ضع الورقة في وسط المربع وجرّب مسافات ودورانات وإضاءات مختلفة. راقب وضوح الحروف في `Binary` وFPS على الفيديو، واحفظ لقطات تمثل الحالات التي تريد مراجعتها. خيار `--level` يقبل `t1` و`t2` و`t3` و`t4` حاليًا، وستُضاف `t5` في المرحلة النهائية.
 
 ## تشغيل مرحلة T2 (كشف الشبكة والتحويل المنظوري)
 
@@ -103,4 +103,24 @@ python -m ar_wordsearch --source 0 --words data/words.txt --level t3
 
 ```bat
 python -m ar_wordsearch.eval_t3
+```
+
+## تشغيل مرحلة T4 (التتبّع والمتانة)
+
+```bat
+python -m ar_wordsearch --source 0 --words data/words.txt --level t4
+```
+
+أو على مجلد الصور/الأمثلة:
+
+```bat
+python -m ar_wordsearch --source data --words data/words.txt --level t4
+```
+
+تنظّم T4 عمل النظام في خمس حالات صريحة تُعرض على الشاشة (`SEARCH → LOCK → READ → TRACK → LOST`)، وتتبع الورقة باستعمال `Lucas-Kanade Optical Flow + RANSAC Homography` دون إعادة الكشف الكامل أو القراءة في كل إطار (مع التصويت الزمني، ورفض `Motion Blur`، وتطبيع الإضاءة بـ `Background Normalization + CLAHE`، وتحمّل `Occlusion` حتى 25%+، وكشف استبدال الورقة). اضغط `r` لإعادة تعيين التتبّع يدوياً إلى `SEARCH`.
+
+لتشغيل تجارب وقياسات T4 وحفظها في `results/t4/`:
+
+```bat
+python -m ar_wordsearch.eval_t4
 ```

@@ -49,3 +49,25 @@
   wide-I penalty that hurt accuracy on bold O and serifed monospace I; also
   replaced slow per-template Python loop calls with mathematically identical
   vectorized NCC verified against `cv2.matchTemplate`.
+
+## T4
+
+- AI assistance: designed and implemented `ar_wordsearch/tracking.py` (explicit
+  5-state machine `SEARCH/LOCK/READ/TRACK/LOST`, forward-backward Lucas-Kanade
+  Optical Flow + RANSAC Homography against fixed reference warped points with
+  periodic unoccluded re-seeding, Laplacian-variance motion blur gate,
+  `TemporalVoter` with cached search execution, fast 1/4-scale Background
+  Normalization + CLAHE illumination normalization, per-cell NCC occlusion mask
+  and paper-replacement detection), `ar_wordsearch/eval_t4.py` (6 quantitative
+  benchmarks saved to `results/t4/`), CLI integration (`--level t4` + `r` reset),
+  and `tests/test_t4.py`.
+- Accepted: tracking against fixed warped reference coordinates with incremental
+  LK re-seeding (preserving surviving zero-drift anchors), shift-tolerant (+-2px)
+  20px/cell NCC for occlusion and paper-replacement checks, 1/2-scale
+  morphological-closing background normalization + CLAHE (handling hard cast
+  shadows without edge halos), and per-image reset in static image-folder mode.
+  Achieved 5.0% full detection rate, >100 FPS at 1280x720, continuous 360-deg
+  rotation tracking, 18 px min cell size, 55 deg max tilt, and 25-30% occlusion.
+- Rejected: full-replacement LK re-seeding (caused gradual drift during 360-deg
+  rotation) and Gaussian-blur background estimation (created edge halos on sharp
+  cast shadows).
