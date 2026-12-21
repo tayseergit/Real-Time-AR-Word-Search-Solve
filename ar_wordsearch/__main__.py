@@ -6,6 +6,14 @@ from pathlib import Path
 
 import cv2
 
+from .ar_overlay import (
+    AROverlayCache,
+    PoseSmoother,
+    build_occlusion_alpha_mask,
+    build_word_color_map,
+    draw_status_bar,
+    project_ar_overlay,
+)
 from .debug import PreprocessControls
 from .grid import detect_grid, draw_grid_overlay, draw_warped_grid
 from .ocr import TemplateBank
@@ -14,7 +22,7 @@ from .profiler import Profiler
 from .search import draw_t3_warped, load_words, solve_grid_with_orientation
 from .settings import PreprocessSettings, load_latest_settings
 from .source import VideoSource
-from .tracking import GridTracker, TrackerConfig, draw_t4_hud
+from .tracking import GridTracker, TrackerConfig, TrackerState, draw_t4_hud
 
 WINDOW = "AR Word Search"
 SNAPSHOTS = Path("snapshots")
@@ -50,17 +58,31 @@ def save_snapshot(frame, binary=None, settings=None):
     print(f"Saved {path}" if ok else f"Failed to save {path}")
 
 
-def main():
+def _close_window_safe(name: str) -> None:
+    try:
+        cv2.destroyWindow(name)
+    except cv2.error:
+        pass
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ar_wordsearch")
     parser.add_argument("--source", default="0",
                         help="camera index, video file or image folder")
     parser.add_argument("--words", help="path to words text file (used in t3+)")
-    parser.add_argument("--level", choices=("t1", "t2", "t3", "t4"), default="t1",
-                        help="last processing stage to run")
+    parser.add_argument("--level", choices=("t1", "t2", "t3", "t4", "t5"), default="t5",
+                        help="last processing stage to run (default: t5)")
+    parser.add_argument("--mirror", action="store_true",
+                        help="horizontally flip input frames (for mirrored webcams)")
     parser.add_argument("--debug", action="store_true",
-                        help="show live T1 preprocessing controls")
+                        help="show diagnostic windows, telemetry, and live T1 controls")
     parser.add_argument("--resume-last", action="store_true",
                         help="start with the most recently saved T1 comparison settings")
+    return parser
+
+
+def main():
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     settings = PreprocessSettings()
@@ -73,10 +95,11 @@ def main():
 
     video = VideoSource(args.source)
     profiler = Profiler()
+    debug_mode = args.debug
     controls = PreprocessControls(settings) if args.debug else None
-    template_bank = TemplateBank() if args.level in ("t3", "t4") else None
+    template_bank = TemplateBank() if args.level in ("t3", "t4", "t5") else None
     words = []
-    if args.level in ("t3", "t4"):
+    if args.level in ("t3", "t4", "t5"):
         if args.words is not None:
             words_path = Path(args.words)
             if not words_path.is_file():
@@ -90,18 +113,27 @@ def main():
                 print(f"Loaded {len(words)} words from {default_words}")
             else:
                 print(f"Warning: default words file not found ({default_words}); running OCR without word list.")
+
     tracker = None
-    if args.level == "t4":
+    smoother = None
+    overlay_cache = None
+    color_map = build_word_color_map(words)
+    if args.level in ("t4", "t5"):
         cfg = (
             TrackerConfig(lock_frames=1, vote_frames=1)
             if video.images
             else TrackerConfig()
         )
         tracker = GridTracker(words, bank=template_bank, config=cfg)
+    if args.level == "t5":
+        smoother = PoseSmoother()
+        overlay_cache = AROverlayCache()
+
     delay = 500 if video.images else 1
     paused = False
     frame = None
     binary = None
+    last_t4_result = None
 
     try:
         while True:
@@ -114,8 +146,10 @@ def main():
 
                 if args.source.isdigit():
                     frame = center_square(frame)
+                if args.mirror:
+                    frame = cv2.flip(frame, 1)
 
-            if frame is not None and (not paused or args.debug):
+            if frame is not None and (not paused or debug_mode):
                 if controls is not None:
                     settings = controls.read()
 
@@ -140,44 +174,106 @@ def main():
                         t3_result = solve_grid_with_orientation(
                             grid, words, template_bank, use_secondary_features=True
                         )
-                elif args.level == "t4" and tracker is not None:
-                    if video.images and not paused:
-                        tracker.reset()
-                    with profiler.stage("t4"):
-                        t4_result = tracker.update(frame, binary, scale, settings=settings)
+                elif args.level in ("t4", "t5") and tracker is not None:
+                    if not paused:
+                        if video.images:
+                            tracker.reset()
+                            if smoother is not None:
+                                smoother.reset()
+                        with profiler.stage("track" if args.level == "t5" else "t4"):
+                            last_t4_result = tracker.update(frame, binary, scale, settings=settings)
+                    t4_result = last_t4_result
+                    if t4_result is not None:
                         grid = t4_result.grid
                         t3_result = t4_result.t3_result
 
                 with profiler.stage("draw"):
-                    view = frame.copy()  # keep the original clean
-                    if args.level in ("t2", "t3"):
-                        draw_grid_overlay(view, grid)
-                    if args.level == "t3" and t3_result is not None:
-                        cv2.putText(
+                    if args.level == "t5" and t4_result is not None and tracker is not None:
+                        view = frame.copy()
+                        if (
+                            t4_result.state in (TrackerState.SEARCH, TrackerState.LOST)
+                            or t4_result.paper_replaced
+                        ):
+                            if smoother is not None:
+                                smoother.reset()
+                        elif (
+                            t4_result.corners is not None
+                            and t3_result is not None
+                            and t4_result.rows > 0
+                            and smoother is not None
+                            and overlay_cache is not None
+                        ):
+                            warped_w = t4_result.cols * t4_result.cell_size
+                            warped_h = t4_result.rows * t4_result.cell_size
+                            sm_corners, H_c2r, H_r2c = smoother.update(
+                                t4_result.corners, warped_w, warped_h
+                            )
+                            ov_bgr, ov_alpha, color_map = overlay_cache.get_overlay(
+                                t4_result.rows,
+                                t4_result.cols,
+                                t4_result.cell_size,
+                                words,
+                                t3_result.unrotated_outcomes,
+                            )
+                            occ_mask = build_occlusion_alpha_mask(
+                                t4_result.rows,
+                                t4_result.cols,
+                                t4_result.cell_size,
+                                t4_result.occluded_cells,
+                                frame_bgr=frame,
+                                H_curr_to_ref=H_c2r,
+                                ref_warped_bgr=grid.warped if grid is not None else None,
+                            )
+                            view = project_ar_overlay(
+                                view, ov_bgr, ov_alpha, H_r2c, sm_corners, occ_mask
+                            )
+
+                        if debug_mode:
+                            draw_t4_hud(view, t4_result, tracker)
+                            draw_stats(view, profiler.report())
+                        view = draw_status_bar(
                             view,
-                            f"T3 rot={t3_result.rotation_deg}deg  "
-                            f"found={t3_result.found_count}/{len(words)} "
-                            f"(exact={t3_result.exact_count})",
-                            (10, view.shape[0] - 42),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2,
+                            words,
+                            t3_result.outcomes if t3_result is not None else None,
+                            color_map,
+                            t4_result.state,
+                            profiler.fps(),
                         )
-                    elif args.level == "t4" and t4_result is not None and tracker is not None:
-                        draw_t4_hud(view, t4_result, tracker)
-                    draw_stats(view, profiler.report())
-                    if args.debug:
-                        cv2.putText(view, f"{args.level.upper()}  {settings.filter_name} "
-                                    f"k={settings.kernel_size}  "
-                                    f"{settings.threshold}  "
-                                    f"width={settings.width}  "
-                                    f"block={settings.block_size}  C={settings.c}",
-                                    (10, view.shape[0] - 15),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                    cv2.imshow(WINDOW, view)
-                    cv2.imshow("Binary", binary)
-                    if args.level == "t2" and grid is not None:
-                        cv2.imshow("Warped Grid", draw_warped_grid(grid))
-                    elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
-                        cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
+                        cv2.imshow(WINDOW, view)
+                        if debug_mode:
+                            cv2.imshow("Binary", binary)
+                            if grid is not None and t3_result is not None:
+                                cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
+                    else:
+                        view = frame.copy()  # keep the original clean
+                        if args.level in ("t2", "t3"):
+                            draw_grid_overlay(view, grid)
+                        if args.level == "t3" and t3_result is not None:
+                            cv2.putText(
+                                view,
+                                f"T3 rot={t3_result.rotation_deg}deg  "
+                                f"found={t3_result.found_count}/{len(words)} "
+                                f"(exact={t3_result.exact_count})",
+                                (10, view.shape[0] - 42),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2,
+                            )
+                        elif args.level == "t4" and t4_result is not None and tracker is not None:
+                            draw_t4_hud(view, t4_result, tracker)
+                        draw_stats(view, profiler.report())
+                        if debug_mode:
+                            cv2.putText(view, f"{args.level.upper()}  {settings.filter_name} "
+                                        f"k={settings.kernel_size}  "
+                                        f"{settings.threshold}  "
+                                        f"width={settings.width}  "
+                                        f"block={settings.block_size}  C={settings.c}",
+                                        (10, view.shape[0] - 15),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                        cv2.imshow(WINDOW, view)
+                        cv2.imshow("Binary", binary)
+                        if args.level == "t2" and grid is not None:
+                            cv2.imshow("Warped Grid", draw_warped_grid(grid))
+                        elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
+                            cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
 
             key = cv2.waitKey(30 if paused else delay) & 0xFF
             if key == ord("q"):
@@ -187,11 +283,22 @@ def main():
                 profiler.skip()
             elif key == ord("r") and tracker is not None:
                 tracker.reset()
+                last_t4_result = None
+                if smoother is not None:
+                    smoother.reset()
+                if overlay_cache is not None:
+                    overlay_cache.reset()
                 print("Tracker reset to SEARCH")
+            elif key == ord("d") and args.level == "t5":
+                debug_mode = not debug_mode
+                if not debug_mode:
+                    _close_window_safe("Binary")
+                    _close_window_safe("Warped Grid")
+                print(f"Debug mode: {'ON' if debug_mode else 'OFF'}")
             elif key == ord("s"):
                 if frame is not None:
-                    save_snapshot(frame, binary if args.debug else None,
-                                  settings if args.debug else None)
+                    save_snapshot(frame, binary if debug_mode else None,
+                                  settings if debug_mode else None)
     finally:
         video.release()
         cv2.destroyAllWindows()

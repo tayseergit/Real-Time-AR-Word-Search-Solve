@@ -71,3 +71,18 @@
 - Rejected: full-replacement LK re-seeding (caused gradual drift during 360-deg
   rotation) and Gaussian-blur background estimation (created edge halos on sharp
   cast shadows).
+
+## T5
+
+- AI assistance: designed and implemented `ar_wordsearch/ar_overlay.py`
+  (`AROverlayCache` for cached rounded-cap translucent word highlight strokes,
+  `PoseSmoother` adaptive EMA corner smoothing, `build_occlusion_alpha_mask`
+  combining T4 cell occlusion with fine warped-space foreground refinement,
+  fast ROI inverse-homography projection & alpha blending, integrated bottom
+  `draw_status_bar` with matching word colors / state / FPS, and corner
+  reprojection error metrics), `ar_wordsearch/eval_t5.py`, final single-command
+  CLI integration in `ar_wordsearch/__main__.py` (default `--level t5`,
+  `--mirror`, `--debug`, `d` debug toggle, `r` reset), and `tests/test_t5.py`.
+- Accepted: ROI-bounded inverse-homography warping + Porter-Duff overlay caching
+  so full T1-T5 AR projection runs well above 15 FPS at 1280x720 with smooth
+  pose stabilization and occlusion-aware line suppression over hands/pens.
