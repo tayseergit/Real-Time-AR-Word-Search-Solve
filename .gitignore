@@ -1,2 +1,20 @@
+# Generated project data & benchmark outputs
 /snapshots/
 /results/
+
+# Python caches & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Editor & OS junk
+.vscode/powershell_history.txt
+.DS_Store
+Thumbs.db
