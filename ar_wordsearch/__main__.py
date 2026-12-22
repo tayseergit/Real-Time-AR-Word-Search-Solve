@@ -74,6 +74,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="last processing stage to run (default: t5)")
     parser.add_argument("--mirror", action="store_true",
                         help="horizontally flip input frames (for mirrored webcams)")
+    parser.add_argument("--square", action="store_true",
+                        help="crop webcam frames to a centered square instead of full 1280x720")
     parser.add_argument("--debug", action="store_true",
                         help="show diagnostic windows, telemetry, and live T1 controls")
     parser.add_argument("--resume-last", action="store_true",
@@ -144,7 +146,7 @@ def main():
                     break
                 profiler.tick()
 
-                if args.source.isdigit():
+                if args.source.isdigit() and args.square:
                     frame = center_square(frame)
                 if args.mirror:
                     frame = cv2.flip(frame, 1)
