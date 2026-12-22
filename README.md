@@ -1,6 +1,6 @@
 # AR Word Search
 
-المشروع حاليًا في مرحلة T1. يقرأ التطبيق الفيديو من كاميرا أو ملف فيديو أو مجلد صور، ويعرض الصورة مع FPS وزمن القراءة والمعالجة. تعالج T1 نسخة مصغّرة من الإطار باستخدام مرشح وعتبة، وتعرض النتيجة الثنائية في نافذة `Binary`. لا يُكتشف إطار الشبكة ولا تُقرأ الحروف أو الكلمات في هذه المرحلة.
+المشروع ينفّذ تطبيق الواقع المعزز لحل ألغاز الكلمات (Word Search) بخوارزميات الرؤية الحاسوبية الكلاسيكية فقط (`Python` + `OpenCV` + `NumPy`) عبر المراحل الأساسية `T1`–`T5` بالإضافة إلى المهمة الاختيارية `T6` (إعادة بناء الخوارزميات الأساسية من الصفر بـ `NumPy` فقط).
 
 ## الإعداد والتشغيل
 
@@ -11,7 +11,7 @@ conda activate opencv_test
 python -m ar_wordsearch --source 0 --level t1
 ```
 
-القيمة `0` تعني كاميرا اللابتوب. يمكن تجربة `--source 1` إذا كانت الكاميرا متصلة برقم آخر. يقبل `--source` أيضًا مسار ملف فيديو أو مجلد صور. يطلب التطبيق دقة كاميرا 1280×720، ويقص الصورة من الوسط إلى مربع قبل العرض والمعالجة والحفظ. الدقة الفعلية تعتمد على ما تعيده الكاميرا.
+القيمة `0` تعني كاميرا اللابتوب. يمكن تجربة `--source 1` إذا كانت الكاميرا متصلة برقم آخر. يقبل `--source` أيضًا مسار ملف فيديو أو مجلد صور. يطلب التطبيق دقة كاميرا `1280×720` ويحافظ عليها كاملة افتراضيًا (يمكن تمرير `--square` لقصها إلى مربع من الوسط اختياريًا). الدقة الفعلية تعتمد على ما تعيده الكاميرا.
 
 في PowerShell، إذا لم يعمل أمر `conda`، استخدم مفسّر البيئة مباشرة من مجلد المشروع:
 
@@ -58,10 +58,10 @@ python -m ar_wordsearch.experiments --source snapshots
 ## مقارنة جميع اللقطات دفعة واحدة
 
 ```bat
-python -m ar_wordsearch.experiments --source snapshots --batch
+python -m ar_wordsearch.experiments --source data --batch --output results/t1
 ```
 
-يطبّق هذا الأمر المرشحات الثلاثة والعتبتين على كل صورة في حالات الصورة الأصلية، والضجيج المصطنع، وطمس الحركة المصطنع. يحفظ PSNR ووسيط الزمن عبر ثلاث تشغيلات في `results/t1/comparison.csv`. يعيد التشغيل كتابة هذا الملف. القيم الافتراضية هي `--noise-sigma 20` و`--motion-length 9` و`--motion-angle 0`، ويمكن تغييرها في الأمر.
+يطبّق هذا الأمر المرشحات الثلاثة (`Gaussian`, `Median`, `Bilateral`) والعتبتين (`Adaptive`, `Otsu`) على كل صورة في أربع حالات: الأصلية، الضجيج المصطنع، طمس الحركة المصطنع، والإضاءة غير المتجانسة. يقيس `PSNR` ووسيط الزمن وأثر كل مرشح/عتبة على كشف الشبكة ودقة قراءة الحروف (`OCR`) وعدد الكلمات المكتشفة، وينفّذ `sweep` لطول طمس الحركة (`1..17 px`)، ويحفظ `results/t1/comparison.csv` و`results/t1/summary.json` وصورة المقارنة `results/t1/otsu_vs_adaptive_uneven.png`. القيم الافتراضية هي `--noise-sigma 20` و`--motion-length 9` و`--motion-angle 0`، ويمكن تغييرها في الأمر (وكذلك تمرير `--source snapshots` بعد التقاط لقطات الكاميرا الحية).
 
 لاختبار T1 على كاميرا حية، ضع الورقة في وسط المربع وجرّب مسافات ودورانات وإضاءات مختلفة. راقب وضوح الحروف في `Binary` وFPS على الفيديو، واحفظ لقطات تمثل الحالات التي تريد مراجعتها. خيار `--level` يقبل `t1` و`t2` و`t3` و`t4` و`t5` (الافتراضي الآن هو `t5` للتطبيق المتكامل).
 
@@ -79,7 +79,13 @@ python -m ar_wordsearch --source data --level t2
 
 تعرض T2 الزوايا الأربع المرتّبة (`1:TL` إلى `4:BL`) ومراكز الخلايا على الفيديو الأصلي، وتفتح نافذة `Warped Grid` للشبكة المستقيمة بخلايا مربعة، وتعرض `No grid detected` عند عدم وجود شبكة صالحة.
 
-لتشغيل اختبارات الوحدة (Unit Tests):
+لتشغيل تقييم T2 (الدوران، الإمالة، الخطوط الداخلية، الرفض) وحفظه في `results/t2/`:
+
+```bat
+python -m ar_wordsearch.eval_t2 --tests-dir "C:\Users\Pro\Desktop\Tests" --output results/t2
+```
+
+لتشغيل اختبارات الوحدة (Unit Tests) لجميع المراحل `T1`–`T6`:
 
 ```bat
 python -m unittest discover -s tests -v
@@ -105,6 +111,12 @@ python -m ar_wordsearch --source 0 --words data/words.txt --level t3
 python -m ar_wordsearch.eval_t3
 ```
 
+ولتقييم نحو 10 لقطات حية محفوظة من الكاميرا في `snapshots/`:
+
+```bat
+python -m ar_wordsearch.eval_t3 --snapshots snapshots --words words.txt
+```
+
 ## تشغيل مرحلة T4 (التتبّع والمتانة)
 
 ```bat
@@ -128,7 +140,7 @@ python -m ar_wordsearch.eval_t4
 ## تشغيل التطبيق المتكامل T5 (الواقع المعزز النهائي)
 
 ```bat
-python -m ar_wordsearch --source 0 --words data/words.txt
+python -m ar_wordsearch --source 0 --words words.txt
 ```
 
 أو على مجلد الصور/الأمثلة أو ملف فيديو:
@@ -140,6 +152,7 @@ python -m ar_wordsearch --source data --words data/words.txt
 الخيارات والمفاتيح في الوضع النهائي (`--level t5` هو الافتراضي):
 
 - `--mirror` لعكس صورة الكاميرا أفقياً عند استخدام كاميرات ويب تعكس الصورة.
+- `--square` لقص إطار الكاميرا إلى مربع مركزي (معطّل افتراضيًا للحفاظ على `1280×720`).
 - `--debug` لإظهار النوافذ التشخيصية (`Binary` و`Warped Grid`) وتفاصيل التتبّع وشرائط ضبط T1.
 - `d` لتبديل وضع الـ Debug أثناء التشغيل.
 - `r` لإعادة تعيين التتبّع ومنعّم الـ Pose إلى `SEARCH`.
@@ -150,3 +163,21 @@ python -m ar_wordsearch --source data --words data/words.txt
 ```bat
 python -m ar_wordsearch.eval_t5
 ```
+
+## المهمة الاختيارية T6 (الخوارزميات الأساسية من الصفر بـ NumPy فقط)
+
+تقع وحدات T6 المعزولة داخل `ar_wordsearch/from_scratch/` دون أي استدعاء لـ `OpenCV` أو `SciPy` أو مكتبات تعلم الآلة:
+
+- `homography.py`: `Hartley Coordinate Normalization` + `DLT (SVD)` + `RANSAC`.
+- `warp.py`: `Inverse Perspective Warping` مع `Bilinear Interpolation` باستخدام `NumPy Vectorization` دون أي حلقات على البكسلات.
+- `template_matching.py`: `NCC` (`ccoeff_normed` و`ccorr_normed`) بالإضافة إلى `SSD` للمقارنة تحت تغيّر الإضاءة.
+- `morphology.py`: `Erosion` و`Dilation` و`Opening` و`Closing` و`Connected Components Labeling` (4- و8-connectivity) مع الإحصاءات ومراكز الكتل.
+
+لتشغيل تقييم T6 ومقارنته مع `OpenCV` على الألغاز الكلاسيكية:
+
+```bat
+python -m ar_wordsearch.eval_t6 --tests-dir "C:\Users\Pro\Desktop\Tests" --output results/t6
+```
+
+الأجوبة النظرية القصيرة للمناقشة الفردية موجودة في `T6_THEORY.md`.
+
