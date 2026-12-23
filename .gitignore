@@ -2,6 +2,10 @@
 /snapshots/
 /results/
 
+# Extra local & downloaded test puzzles
+/data/user_tests/
+/data/internet/
+
 # Python caches & bytecode
 __pycache__/
 *.py[cod]

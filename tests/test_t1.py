@@ -21,7 +21,12 @@ from ar_wordsearch.preprocess import apply_filter, apply_threshold, preprocess
 from ar_wordsearch.profiler import Profiler
 from ar_wordsearch.search import load_words
 from ar_wordsearch.settings import PreprocessSettings
-from ar_wordsearch.source import VideoSource
+from ar_wordsearch.source import (
+    VideoSource,
+    _LatestFrameGrabber,
+    clamp_live_resolution,
+    is_live_source,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -154,6 +159,54 @@ class TestT1VideoPipelineAndPreprocessing(unittest.TestCase):
         args = parser.parse_args(["--source", "0", "--words", "words.txt"])
         self.assertFalse(args.square)
         self.assertEqual(args.level, "t5")
+        self.assertEqual(args.backend, "auto")
+        self.assertEqual(args.max_width, 1280)
+        args_cam = parser.parse_args(["--source", "1", "--backend", "dshow", "--max-width", "960"])
+        self.assertEqual(args_cam.backend, "dshow")
+        self.assertEqual(args_cam.max_width, 960)
+
+    def test_is_live_source_and_clamp_live_resolution(self):
+        self.assertTrue(is_live_source("0"))
+        self.assertTrue(is_live_source("2"))
+        self.assertTrue(is_live_source("http://192.168.1.5:8080/video"))
+        self.assertTrue(is_live_source("rtsp://127.0.0.1:8554/cam"))
+        self.assertFalse(is_live_source("data"))
+        self.assertFalse(is_live_source("sample.mp4"))
+
+        hd = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.assertIs(clamp_live_resolution(hd, 1280), hd)
+
+        fhd = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        clamped = clamp_live_resolution(fhd, 1280)
+        self.assertEqual(clamped.shape, (720, 1280, 3))
+
+    def test_latest_frame_grabber_drops_stale_frames(self):
+        class _FakeCap:
+            def __init__(self):
+                self.n = 0
+
+            def read(self):
+                time.sleep(0.005)
+                self.n += 1
+                return True, np.full((16, 16, 3), self.n % 255, dtype=np.uint8)
+
+        fake = _FakeCap()
+        grabber = _LatestFrameGrabber(fake)
+        try:
+            ok1, f1 = grabber.read(timeout=1.0)
+            self.assertTrue(ok1)
+            self.assertIsNotNone(f1)
+            v1 = int(f1[0, 0, 0])
+
+            # Simulate slow consumer (80ms) while camera keeps emitting frames every ~5ms
+            time.sleep(0.08)
+            ok2, f2 = grabber.read(timeout=1.0)
+            self.assertTrue(ok2)
+            v2 = int(f2[0, 0, 0])
+            # Must have skipped stale intermediate frames instead of reading v1 + 1
+            self.assertGreater(v2 - v1, 3)
+        finally:
+            grabber.stop()
 
 
 if __name__ == "__main__":

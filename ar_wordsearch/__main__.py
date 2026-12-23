@@ -80,6 +80,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="horizontally flip input frames (for mirrored webcams)")
     parser.add_argument("--square", action="store_true",
                         help="crop webcam frames to a centered square instead of full 1280x720")
+    parser.add_argument("--backend", choices=("auto", "dshow", "msmf", "any"), default="auto",
+                        help="camera capture backend on Windows (default: auto -> DirectShow then fallback)")
+    parser.add_argument("--max-width", type=int, default=1280,
+                        help="max live frame dimension in pixels (downscales 1080p/4K phone streams)")
     parser.add_argument("--debug", action="store_true",
                         help="show diagnostic windows, telemetry, and live T1 controls")
     parser.add_argument("--resume-last", action="store_true",
@@ -99,7 +103,7 @@ def main():
             parser.error(f"Cannot load last T1 settings: {error}")
         print(f"Loaded T1 settings from {settings_path}")
 
-    video = VideoSource(args.source)
+    video = VideoSource(args.source, backend=args.backend, max_live_dim=args.max_width)
     profiler = Profiler()
     debug_mode = args.debug
     controls = PreprocessControls(settings) if args.debug else None
@@ -166,15 +170,25 @@ def main():
                 if controls is not None:
                     settings = controls.read()
 
-                with profiler.stage("preprocess"):
-                    _, binary, scale = preprocess(
-                        frame, width=settings.width,
-                        block_size=settings.block_size, c=settings.c,
-                        filter_name=settings.filter_name,
-                        kernel_size=settings.kernel_size,
-                        bilateral_sigma=settings.bilateral_sigma,
-                        threshold=settings.threshold,
-                    )
+                skip_preprocess = (
+                    args.level == "t5"
+                    and not debug_mode
+                    and tracker is not None
+                    and tracker.state == TrackerState.TRACK
+                )
+                if skip_preprocess:
+                    binary = None
+                    scale = 1.0
+                else:
+                    with profiler.stage("preprocess"):
+                        _, binary, scale = preprocess(
+                            frame, width=settings.width,
+                            block_size=settings.block_size, c=settings.c,
+                            filter_name=settings.filter_name,
+                            kernel_size=settings.kernel_size,
+                            bilateral_sigma=settings.bilateral_sigma,
+                            threshold=settings.threshold,
+                        )
 
                 grid = None
                 t3_result = None
