@@ -102,7 +102,7 @@ def _open_camera(index: int, backend: str = "auto"):
 
 
 class VideoSource:
-    """Camera, network stream, video file or image folder behind the same interface."""
+    """Camera, network stream, video file, single image, or image folder behind the same interface."""
 
     def __init__(self, source: str, backend: str = "auto", max_live_dim: int = 1280):
         self.cap = None      # used for camera, stream, and video
@@ -126,7 +126,9 @@ class VideoSource:
                 if p.suffix.lower() in IMAGE_EXTENSIONS
             )
             if not self.images:
-                raise ValueError(f"No images in folder: {source}")
+                raise ValueError(f"No images found in folder: {source}")
+        elif Path(source).is_file() and Path(source).suffix.lower() in IMAGE_EXTENSIONS:
+            self.images = [Path(source)]
         else:
             self.cap = cv2.VideoCapture(source)
 
