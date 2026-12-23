@@ -147,6 +147,8 @@ def main():
         overlay_cache = AROverlayCache()
 
     delay = 500 if video.images else 1
+    single_image = len(video.images) == 1
+    needs_redraw = False
     paused = False
     frame = None
     binary = None
@@ -166,7 +168,8 @@ def main():
                 if args.mirror:
                     frame = cv2.flip(frame, 1)
 
-            if frame is not None and (not paused or debug_mode):
+            if frame is not None and (not paused or debug_mode or needs_redraw):
+                needs_redraw = False
                 if controls is not None:
                     settings = controls.read()
 
@@ -302,6 +305,9 @@ def main():
                         elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
                             cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
 
+                if single_image and frame is not None and not paused:
+                    paused = True
+
             key = cv2.waitKey(30 if paused else delay) & 0xFF
             if key == ord("q"):
                 break
@@ -318,6 +324,7 @@ def main():
                 print("Tracker reset to SEARCH")
             elif key == ord("d") and args.level == "t5":
                 debug_mode = not debug_mode
+                needs_redraw = True
                 if not debug_mode:
                     _close_window_safe("Binary")
                     _close_window_safe("Warped Grid")

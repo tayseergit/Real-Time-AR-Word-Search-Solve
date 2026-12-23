@@ -5,6 +5,7 @@
 # Extra local & downloaded test puzzles
 /data/user_tests/
 /data/internet/
+/data/wasla/
 
 # Python caches & bytecode
 __pycache__/

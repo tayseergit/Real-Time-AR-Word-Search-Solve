@@ -74,6 +74,22 @@ class TestT1VideoPipelineAndPreprocessing(unittest.TestCase):
                 src_vid.release()
             self.assertEqual(frames_read, 3)
 
+    def test_video_source_single_image_file(self):
+        src = VideoSource(str(DATA_DIR / "example_1.png"))
+        try:
+            self.assertIsNone(src.cap)
+            self.assertEqual(len(src.images), 1)
+            self.assertFalse(src.is_live)
+            ok1, frame1 = src.read()
+            self.assertTrue(ok1)
+            self.assertIsNotNone(frame1)
+            self.assertEqual(frame1.ndim, 3)
+            ok2, frame2 = src.read()
+            self.assertFalse(ok2)
+            self.assertIsNone(frame2)
+        finally:
+            src.release()
+
     def test_profiler_tracks_median_fps_and_stages(self):
         prof = Profiler(window=10)
         for _ in range(4):
