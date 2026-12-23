@@ -127,22 +127,38 @@ class AROverlayCache:
         words: list[str],
         unrotated_outcomes: dict[str, WordSearchOutcome],
         stroke_alpha: float = 0.44,
+        mode: str = "classic",
+        path_index: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, tuple[int, int, int]]]:
-        """Return (overlay_bgr, overlay_alpha, color_map) for the canonical warped grid."""
+        """Return (overlay_bgr, overlay_alpha, color_map) for the canonical warped grid.
+
+        In `mode="wasla"`, draws one active Polyline per found word (cycled by `path_index`)
+        with directional arrows and start/end order badges (1 and N).
+        """
         color_map = build_word_color_map(words)
+        is_wasla = (mode == "wasla")
+        selected_map: dict[str, tuple] = {}
+        for w, out in unrotated_outcomes.items():
+            if not out.matches:
+                selected_map[w] = ()
+            elif is_wasla or any(m.direction_name == "PATH" for m in out.matches):
+                selected_map[w] = (out.matches[path_index % len(out.matches)],)
+            else:
+                selected_map[w] = out.matches
+
         matches_sig = tuple(
             (
                 w,
                 unrotated_outcomes[w].status,
                 tuple(
-                    (m.cells[0], m.cells[-1], m.is_uncertain)
-                    for m in unrotated_outcomes[w].matches
+                    (m.cells if (is_wasla or m.direction_name == "PATH") else (m.cells[0], m.cells[-1]), m.is_uncertain)
+                    for m in selected_map[w]
                 ),
             )
             for w in sorted(unrotated_outcomes.keys())
         )
         words_key = tuple(w.strip().upper() for w in words if w.strip())
-        key = (rows, cols, cell_size, round(stroke_alpha, 3), words_key, matches_sig)
+        key = (rows, cols, cell_size, round(stroke_alpha, 3), mode, words_key, matches_sig)
 
         if key == self._last_key and self._overlay_bgr is not None and self._overlay_alpha is not None:
             self.cache_hits += 1
@@ -156,6 +172,7 @@ class AROverlayCache:
 
         thickness = max(12, int(round(0.56 * cell_size)))
         radius = max(6, thickness // 2)
+        path_markers: list[tuple[list[tuple[int, int]], np.ndarray]] = []
 
         for idx, word in enumerate(words):
             w_key = word.strip().upper()
@@ -165,16 +182,24 @@ class AROverlayCache:
             color = color_map.get(w_key, WORD_COLORS[idx % len(WORD_COLORS)])
             color_f = np.array(color, dtype=np.float32)
 
-            for match in outcome.matches:
-                r0, c0 = match.cells[0]
-                r1, c1 = match.cells[-1]
-                p0 = (int(round((c0 + 0.5) * cell_size)), int(round((r0 + 0.5) * cell_size)))
-                p1 = (int(round((c1 + 0.5) * cell_size)), int(round((r1 + 0.5) * cell_size)))
-
+            for match in selected_map.get(w_key, ()):
+                use_polyline = is_wasla or match.direction_name == "PATH"
+                pts = [
+                    (int(round((c + 0.5) * cell_size)), int(round((r + 0.5) * cell_size)))
+                    for r, c in match.cells
+                ]
                 stroke_mask = np.zeros((warped_h, warped_w), dtype=np.uint8)
-                cv2.line(stroke_mask, p0, p1, 255, thickness, cv2.LINE_AA)
-                cv2.circle(stroke_mask, p0, radius, 255, -1, cv2.LINE_AA)
-                cv2.circle(stroke_mask, p1, radius, 255, -1, cv2.LINE_AA)
+                if use_polyline and len(pts) >= 2:
+                    for i in range(len(pts) - 1):
+                        cv2.line(stroke_mask, pts[i], pts[i + 1], 255, thickness, cv2.LINE_AA)
+                    for p in pts:
+                        cv2.circle(stroke_mask, p, radius, 255, -1, cv2.LINE_AA)
+                    path_markers.append((pts, color_f))
+                else:
+                    p0, p1 = pts[0], pts[-1]
+                    cv2.line(stroke_mask, p0, p1, 255, thickness, cv2.LINE_AA)
+                    cv2.circle(stroke_mask, p0, radius, 255, -1, cv2.LINE_AA)
+                    cv2.circle(stroke_mask, p1, radius, 255, -1, cv2.LINE_AA)
 
                 src_a = (stroke_mask.astype(np.float32) / 255.0) * float(stroke_alpha)
                 # Porter-Duff over compositing so intersecting words blend cleanly
@@ -189,11 +214,63 @@ class AROverlayCache:
                 # Subtle outline accent on uncertain (tolerant) matches
                 if match.is_uncertain:
                     accent_mask = np.zeros((warped_h, warped_w), dtype=np.uint8)
-                    cv2.line(accent_mask, p0, p1, 255, 2, cv2.LINE_AA)
+                    if use_polyline and len(pts) >= 2:
+                        for i in range(len(pts) - 1):
+                            cv2.line(accent_mask, pts[i], pts[i + 1], 255, 2, cv2.LINE_AA)
+                    else:
+                        cv2.line(accent_mask, pts[0], pts[-1], 255, 2, cv2.LINE_AA)
                     a_line = (accent_mask.astype(np.float32) / 255.0) * 0.70
                     accent_col = np.array((0, 200, 255), dtype=np.float32)
                     acc_bgr = acc_bgr * (1.0 - a_line[:, :, None]) + accent_col[None, None, :] * a_line[:, :, None]
                     acc_alpha = np.maximum(acc_alpha, a_line)
+
+        # Render crisp direction arrows & start/end order numbers on top of Wasla polylines
+        if path_markers:
+            marker_bgr = np.clip(acc_bgr, 0.0, 255.0).astype(np.uint8)
+            marker_mask = np.zeros((warped_h, warped_w), dtype=np.uint8)
+            badge_r = max(8, int(round(cell_size * 0.20)))
+            for pts, color_f in path_markers:
+                col_t = (int(color_f[0]), int(color_f[1]), int(color_f[2]))
+                dark_col = (max(0, col_t[0] // 2), max(0, col_t[1] // 2), max(0, col_t[2] // 2))
+
+                # Subtle center arrow along the first segment showing direction
+                p0, p1 = pts[0], pts[1]
+                ax0 = int(round(0.32 * p1[0] + 0.68 * p0[0]))
+                ay0 = int(round(0.32 * p1[1] + 0.68 * p0[1]))
+                ax1 = int(round(0.76 * p1[0] + 0.24 * p0[0]))
+                ay1 = int(round(0.76 * p1[1] + 0.24 * p0[1]))
+                cv2.arrowedLine(marker_bgr, (ax0, ay0), (ax1, ay1), dark_col, 2, cv2.LINE_AA, tipLength=0.45)
+                cv2.arrowedLine(marker_mask, (ax0, ay0), (ax1, ay1), 235, 2, cv2.LINE_AA, tipLength=0.45)
+
+                # Arrow near the end of multi-segment paths
+                if len(pts) >= 3:
+                    pe0, pe1 = pts[-2], pts[-1]
+                    bx0 = int(round(0.24 * pe1[0] + 0.76 * pe0[0]))
+                    by0 = int(round(0.24 * pe1[1] + 0.76 * pe0[1]))
+                    bx1 = int(round(0.68 * pe1[0] + 0.32 * pe0[0]))
+                    by1 = int(round(0.68 * pe1[1] + 0.32 * pe0[1]))
+                    cv2.arrowedLine(marker_bgr, (bx0, by0), (bx1, by1), dark_col, 2, cv2.LINE_AA, tipLength=0.45)
+                    cv2.arrowedLine(marker_mask, (bx0, by0), (bx1, by1), 235, 2, cv2.LINE_AA, tipLength=0.45)
+
+                # Start badge ("1") slightly offset to top-left corner of start cell
+                s_pos = (max(badge_r + 1, pts[0][0] - badge_r), max(badge_r + 1, pts[0][1] - badge_r))
+                cv2.circle(marker_bgr, s_pos, badge_r, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(marker_bgr, s_pos, badge_r, dark_col, 2, cv2.LINE_AA)
+                cv2.circle(marker_mask, s_pos, badge_r + 1, 245, -1, cv2.LINE_AA)
+                cv2.putText(marker_bgr, "1", (s_pos[0] - 4, s_pos[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, dark_col, 1, cv2.LINE_AA)
+
+                # End badge (N) slightly offset to bottom-right corner of end cell
+                end_txt = str(len(pts))
+                e_pos = (min(warped_w - badge_r - 1, pts[-1][0] + badge_r), min(warped_h - badge_r - 1, pts[-1][1] + badge_r))
+                cv2.circle(marker_bgr, e_pos, badge_r, col_t, -1, cv2.LINE_AA)
+                cv2.circle(marker_bgr, e_pos, badge_r, (255, 255, 255), 1, cv2.LINE_AA)
+                cv2.circle(marker_mask, e_pos, badge_r + 1, 245, -1, cv2.LINE_AA)
+                tx_off = 4 * len(end_txt)
+                cv2.putText(marker_bgr, end_txt, (e_pos[0] - tx_off, e_pos[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
+
+            m_a = marker_mask.astype(np.float32) / 255.0
+            acc_bgr = np.where(m_a[:, :, None] > 0.01, marker_bgr.astype(np.float32), acc_bgr)
+            acc_alpha = np.maximum(acc_alpha, m_a)
 
         self._overlay_bgr = np.clip(acc_bgr, 0.0, 255.0).astype(np.uint8)
         self._overlay_alpha = np.clip(acc_alpha, 0.0, 1.0).astype(np.float32)
@@ -348,11 +425,13 @@ def draw_status_bar(
     color_map: dict[str, tuple[int, int, int]],
     state: TrackerState,
     fps: float,
+    mode: str = "classic",
+    path_index: int = 0,
 ) -> np.ndarray:
     """Append an integrated bottom status bar showing found/missing words, state, and FPS."""
     w = frame_bgr.shape[1]
     outcomes = outcomes or {}
-    found_words: list[tuple[str, str]] = []
+    found_words: list[tuple[str, str, int]] = []
     missing_words: list[str] = []
     for raw_w in words:
         wk = raw_w.strip().upper()
@@ -360,12 +439,12 @@ def draw_status_bar(
             continue
         out = outcomes.get(wk)
         if out is not None and out.found:
-            found_words.append((wk, out.status))
+            found_words.append((wk, out.status, len(out.matches)))
         else:
             missing_words.append(wk)
 
-    # Reserve right side of row 1 for STATE + FPS badges
-    right_reserve = 230
+    # Reserve right side of row 1 for optional WASLA [n] + STATE + FPS badges
+    right_reserve = 325 if mode == "wasla" else 230
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     def _layout_pills(items: list[tuple[str, tuple[int, int, int], Optional[tuple[int, int, int]]]],
@@ -382,13 +461,19 @@ def draw_status_bar(
             cx += pw + 8
         return rows_out
 
+    def _pill_text(wk: str, st: str, n_paths: int) -> str:
+        base = f"{wk}?" if st == "tolerant" else wk
+        if mode == "wasla" and n_paths > 1:
+            return f"{base} {(path_index % n_paths) + 1}/{n_paths}"
+        return base
+
     found_items = [
         (
-            f"{wk}?" if st == "tolerant" else wk,
+            _pill_text(wk, st, n_paths),
             color_map.get(wk, (80, 180, 60)),
             (0, 210, 255) if st == "tolerant" else None,
         )
-        for wk, st in found_words
+        for wk, st, n_paths in found_words
     ]
     missing_items = [
         (wk, (65, 58, 55), (75, 75, 220))
@@ -442,6 +527,11 @@ def draw_status_bar(
     state_w = stw + 16
     state_x = max(10, fps_x - state_w - 10)
     _draw_pill(bar, state_label, state_x, 8, fill_bgr=(30, 30, 30), border_bgr=state_color, text_bgr=state_color)
+    if mode == "wasla":
+        mode_label = "WASLA [n]"
+        (mtw, _), _ = cv2.getTextSize(mode_label, font, 0.45, 1)
+        mode_x = max(10, state_x - (mtw + 16) - 8)
+        _draw_pill(bar, mode_label, mode_x, 8, fill_bgr=(60, 45, 30), border_bgr=(240, 190, 70), text_bgr=(240, 210, 120))
 
     # Draw NOT FOUND section (if any)
     if missing_rows:

@@ -67,6 +67,7 @@ class TrackerConfig:
     replacement_confirm_checks: int = 3
     lost_hold_frames: int = 1
     use_illumination_norm: bool = True
+    search_mode: str = "classic"
 
 
 @dataclass
@@ -575,9 +576,16 @@ class GridTracker:
             )
         )
         if need_orientation:
-            sol = solve_grid_with_orientation(
-                grid, self.words, self.bank, use_secondary_features=True
-            )
+            if self.config.search_mode == "wasla":
+                from .free_path import solve_grid_free_path_with_orientation
+
+                sol = solve_grid_free_path_with_orientation(
+                    grid, self.words, self.bank, use_secondary_features=True
+                )
+            else:
+                sol = solve_grid_with_orientation(
+                    grid, self.words, self.bank, use_secondary_features=True
+                )
             self.search_runs += 1
             search_ran = True
             self._chosen_rotation = sol.rotation_deg
@@ -606,7 +614,12 @@ class GridTracker:
 
             # Re-run search ONLY if the voted letter matrix actually changed
             if voted_letters != self._last_searched_letters:
-                outcomes = search_words(voted_read, self.words, allow_tolerant=True)
+                if self.config.search_mode == "wasla":
+                    from .free_path import search_words_free_path
+
+                    outcomes = search_words_free_path(voted_read, self.words, allow_tolerant=True)
+                else:
+                    outcomes = search_words(voted_read, self.words, allow_tolerant=True)
                 self.search_runs += 1
                 search_ran = True
                 exact_count = sum(1 for o in outcomes.values() if o.status == "exact")
