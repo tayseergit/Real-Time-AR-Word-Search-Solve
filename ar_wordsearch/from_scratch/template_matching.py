@@ -71,6 +71,17 @@ def match_template_ncc(
     th, tw = tmpl.shape
     out_h = ih - th + 1
     out_w = iw - tw + 1
+    if out_h == 1 and out_w == 1:
+        if mode == "ccoeff_normed":
+            w_eff = img - img.mean()
+            t_eff = tmpl - tmpl.mean()
+        else:
+            w_eff = img
+            t_eff = tmpl
+        denom = float(np.sqrt(np.sum(w_eff * w_eff) * np.sum(t_eff * t_eff)))
+        val = float(np.clip(np.sum(w_eff * t_eff) / denom, -1.0, 1.0)) if denom > 1e-12 else 0.0
+        return np.array([[val]], dtype=np.float32)
+
     work = out_h * out_w * th * tw
 
     if mode == "ccoeff_normed":
@@ -120,6 +131,10 @@ def match_template_ssd(image: np.ndarray, template: np.ndarray) -> np.ndarray:
     th, tw = tmpl.shape
     out_h = ih - th + 1
     out_w = iw - tw + 1
+    if out_h == 1 and out_w == 1:
+        diff = img - tmpl
+        return np.array([[float(np.sum(diff * diff))]], dtype=np.float32)
+
     work = out_h * out_w * th * tw
 
     if work <= _DIRECT_WORK_THRESHOLD:
@@ -132,3 +147,39 @@ def match_template_ssd(image: np.ndarray, template: np.ndarray) -> np.ndarray:
         cross = _correlate2d_fft(img, tmpl)
         ssd = np.maximum(0.0, sum_i2 + t_energy - 2.0 * cross)
     return ssd.astype(np.float32)
+
+
+def match_patches_ncc_batch(patches: np.ndarray, templates: np.ndarray) -> np.ndarray:
+    """Compute exact zero-mean NCC between N patches (N, H, W) and M templates (M, H, W).
+
+    Pure-NumPy vectorized equivalent of calling match_template_ncc(..., 'ccoeff_normed')
+    for every (patch, template) pair of identical shape.
+    """
+    p_arr = np.asarray(patches, dtype=np.float64)
+    t_arr = np.asarray(templates, dtype=np.float64)
+    if p_arr.ndim != 3 or t_arr.ndim != 3:
+        raise ValueError(
+            f"Expected 3D arrays (N, H, W) and (M, H, W), got {p_arr.shape} and {t_arr.shape}"
+        )
+    if p_arr.shape[1:] != t_arr.shape[1:]:
+        raise ValueError(
+            f"Patch spatial shape {p_arr.shape[1:]} must match template shape {t_arr.shape[1:]}"
+        )
+    p_flat = p_arr.reshape(p_arr.shape[0], -1)
+    t_flat = t_arr.reshape(t_arr.shape[0], -1)
+
+    p_c = p_flat - p_flat.mean(axis=1, keepdims=True)
+    t_c = t_flat - t_flat.mean(axis=1, keepdims=True)
+
+    p_norm = np.linalg.norm(p_c, axis=1, keepdims=True)
+    t_norm = np.linalg.norm(t_c, axis=1, keepdims=True)
+
+    p_unit = np.zeros_like(p_c)
+    t_unit = np.zeros_like(t_c)
+    p_valid = p_norm[:, 0] > 1e-12
+    t_valid = t_norm[:, 0] > 1e-12
+    p_unit[p_valid] = p_c[p_valid] / p_norm[p_valid]
+    t_unit[t_valid] = t_c[t_valid] / t_norm[t_valid]
+
+    scores = np.clip(p_unit @ t_unit.T, -1.0, 1.0)
+    return scores.astype(np.float32)

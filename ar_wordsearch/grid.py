@@ -305,9 +305,16 @@ def detect_grid(frame_full: np.ndarray, binary_small: np.ndarray,
     candidates = find_quad_candidates(binary_small)
     if not candidates:
         # Fallback with light morphological close to bridge small breaks in the frame
-        closed = cv2.morphologyEx(
-            binary_small, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)
-        )
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.morphology import closing, make_structuring_element
+
+            closed = closing(binary_small, make_structuring_element("rect", (3, 3)))
+        else:
+            closed = cv2.morphologyEx(
+                binary_small, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)
+            )
         candidates = find_quad_candidates(closed)
     if not candidates:
         return None
@@ -337,12 +344,21 @@ def detect_grid(frame_full: np.ndarray, binary_small: np.ndarray,
         [[0, 0], [warped_w, 0], [warped_w, warped_h], [0, warped_h]],
         dtype=np.float32,
     )
-    M = cv2.getPerspectiveTransform(corners_refined, dst_pts)
-    M_inv = cv2.getPerspectiveTransform(dst_pts, corners_refined)
+    from .from_scratch import is_t6_engine
 
-    warped = cv2.warpPerspective(
-        frame_full, M, (warped_w, warped_h), flags=cv2.INTER_LINEAR
-    )
+    if is_t6_engine():
+        from .from_scratch.homography import compute_homography_dlt
+        from .from_scratch.warp import warp_perspective_bilinear
+
+        M = compute_homography_dlt(corners_refined, dst_pts)
+        M_inv = compute_homography_dlt(dst_pts, corners_refined)
+        warped = warp_perspective_bilinear(frame_full, M, (warped_w, warped_h))
+    else:
+        M = cv2.getPerspectiveTransform(corners_refined, dst_pts)
+        M_inv = cv2.getPerspectiveTransform(dst_pts, corners_refined)
+        warped = cv2.warpPerspective(
+            frame_full, M, (warped_w, warped_h), flags=cv2.INTER_LINEAR
+        )
     warped_gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
     warped_binary = cv2.adaptiveThreshold(
         warped_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,

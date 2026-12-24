@@ -206,9 +206,18 @@ def extract_letter_patch(
 
     ch, cw = cropped.shape[:2]
     _, binary = cv2.threshold(cropped, 0, 255, cv2.THRESH_BINARY)
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        binary, connectivity=8
-    )
+    from .from_scratch import is_t6_engine
+
+    if is_t6_engine():
+        from .from_scratch.morphology import connected_components_with_stats
+
+        num_labels, labels, stats, centroids = connected_components_with_stats(
+            binary, connectivity=8
+        )
+    else:
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            binary, connectivity=8
+        )
     if num_labels <= 1:
         return np.zeros((patch_size, patch_size), dtype=np.uint8), EMPTY_FEATURES, False
 
@@ -295,6 +304,7 @@ class TemplateBank:
         self.fonts = fonts
         self.templates: dict[str, list[np.ndarray]] = {}
         self._flat_matrix: np.ndarray = np.empty((0, patch_size * patch_size), dtype=np.float32)
+        self._raw_stack: np.ndarray = np.empty((0, patch_size, patch_size), dtype=np.float32)
         self._letter_slices: dict[str, tuple[int, int]] = {}
         self._build()
 
@@ -328,13 +338,22 @@ class TemplateBank:
                 cursor += 1
             self._letter_slices[letter] = (start, cursor)
 
+        raw_imgs = [tmpl for letter in ALPHABET for tmpl in self.templates[letter]]
+        self._raw_stack = np.stack(raw_imgs, axis=0).astype(np.float32)
         raw_mat = np.vstack(all_rows).astype(np.float32)
         self._flat_matrix = _zero_mean_unit_norm(raw_mat)
 
     def match_patch_ncc(self, patch: np.ndarray) -> dict[str, float]:
         """Compute exact TM_CCOEFF_NORMED max score per letter across all font templates."""
-        vec = _zero_mean_unit_norm(patch.astype(np.float32).ravel())
-        all_scores = self._flat_matrix @ vec
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.template_matching import match_patches_ncc_batch
+
+            all_scores = match_patches_ncc_batch(patch[None, ...], self._raw_stack)[0]
+        else:
+            vec = _zero_mean_unit_norm(patch.astype(np.float32).ravel())
+            all_scores = self._flat_matrix @ vec
         return {
             letter: float(all_scores[s:e].max())
             for letter, (s, e) in self._letter_slices.items()
@@ -344,9 +363,18 @@ class TemplateBank:
         """Compute exact TM_CCOEFF_NORMED scores for many patches in one BLAS matmul."""
         if not patches:
             return []
-        mat = np.stack([p.astype(np.float32).ravel() for p in patches], axis=0)
-        norm_mat = _zero_mean_unit_norm(mat)
-        scores_all = norm_mat @ self._flat_matrix.T
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.template_matching import match_patches_ncc_batch
+
+            scores_all = match_patches_ncc_batch(
+                np.stack(patches, axis=0), self._raw_stack
+            )
+        else:
+            mat = np.stack([p.astype(np.float32).ravel() for p in patches], axis=0)
+            norm_mat = _zero_mean_unit_norm(mat)
+            scores_all = norm_mat @ self._flat_matrix.T
         n = len(patches)
         results: list[dict[str, float]] = [{} for _ in range(n)]
         for letter, (s, e) in self._letter_slices.items():

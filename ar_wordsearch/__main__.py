@@ -19,6 +19,7 @@ from .arabic_ocr import ArabicTemplateBank
 from .arabic_render import has_arabic
 from .debug import PreprocessControls
 from .free_path import solve_grid_free_path_with_orientation
+from .from_scratch import set_t6_engine
 from .grid import detect_grid, draw_grid_overlay, draw_warped_grid
 from .ocr import TemplateBank
 from .preprocess import preprocess
@@ -117,6 +118,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="last processing stage to run (default: t5)")
     parser.add_argument("--mode", choices=("classic", "wasla"), default="classic",
                         help="word search mode: classic (straight lines) or wasla (free-path bending words)")
+    parser.add_argument("--engine", choices=("cv", "t6"), default="cv",
+                        help="algorithm backend: cv (OpenCV, fast) or t6 (T6 from-scratch pure NumPy)")
     parser.add_argument("--mirror", action="store_true",
                         help="horizontally flip input frames (for mirrored webcams)")
     parser.add_argument("--square", action="store_true",
@@ -172,6 +175,11 @@ def main():
         template_bank = ArabicTemplateBank() if active_lang == "ar" else TemplateBank()
         print(f"Language mode: {active_lang}")
 
+    engine = args.engine
+    set_t6_engine(engine == "t6")
+    if engine == "t6":
+        print("Engine: T6 (from-scratch pure NumPy)")
+
     tracker = None
     smoother = None
     overlay_cache = None
@@ -190,6 +198,7 @@ def main():
     delay = 500 if video.images else 1
     single_image = len(video.images) == 1
     needs_redraw = False
+    force_rerun = False
     paused = False
     path_index = 0
     frame = None
@@ -212,7 +221,9 @@ def main():
                 if args.mirror:
                     frame = cv2.flip(frame, 1)
 
-            if frame is not None and (not paused or debug_mode or needs_redraw):
+            if frame is not None and (not paused or debug_mode or needs_redraw or force_rerun):
+                rerun_now = force_rerun
+                force_rerun = False
                 needs_redraw = False
                 if controls is not None:
                     settings = controls.read()
@@ -254,7 +265,7 @@ def main():
                                 grid, words, template_bank, use_secondary_features=True
                             )
                 elif args.level in ("t4", "t5") and tracker is not None:
-                    if not paused:
+                    if not paused or rerun_now:
                         if video.images:
                             tracker.reset()
                             if smoother is not None:
@@ -331,6 +342,7 @@ def main():
                             profiler.fps(),
                             mode=args.mode,
                             path_index=path_index,
+                            engine=engine,
                         )
                         window_shown, last_win_size = _show_main_window(
                             view, window_shown, last_win_size
@@ -390,9 +402,6 @@ def main():
                 if single_image and frame is not None and not paused:
                     paused = True
 
-                if single_image and frame is not None and not paused:
-                    paused = True
-
             key = cv2.waitKey(30 if paused else delay) & 0xFF
             if window_shown:
                 try:
@@ -414,6 +423,13 @@ def main():
                 if overlay_cache is not None:
                     overlay_cache.reset()
                 print("Tracker reset to SEARCH")
+            elif key == ord("t"):
+                engine = "t6" if engine == "cv" else "cv"
+                set_t6_engine(engine == "t6")
+                needs_redraw = True
+                if single_image:
+                    force_rerun = True
+                print(f"Switched engine to {engine.upper()}")
             elif key == ord("n") and args.mode == "wasla":
                 path_index += 1
                 needs_redraw = True
@@ -432,6 +448,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        set_t6_engine(False)
         video.release()
         cv2.destroyAllWindows()
 

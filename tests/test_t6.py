@@ -294,6 +294,71 @@ class TestT6FromScratch(unittest.TestCase):
         n_ecv, lbl_ecv, st_ecv, cen_ecv = cv2.connectedComponentsWithStats(empty, connectivity=8)
         _assert_ccl_equivalent(n_e, lbl_e, n_ecv, lbl_ecv, st_e, st_ecv, cen_e, cen_ecv)
 
+    def test_live_t6_engine_switch_end_to_end(self):
+        from ar_wordsearch.__main__ import build_arg_parser
+        from ar_wordsearch.ar_overlay import (
+            AROverlayCache,
+            PoseSmoother,
+            build_word_color_map,
+            draw_status_bar,
+            project_ar_overlay,
+        )
+        from ar_wordsearch.from_scratch import is_t6_engine, set_t6_engine
+        from ar_wordsearch.grid import detect_grid
+        from ar_wordsearch.ocr import TemplateBank
+        from ar_wordsearch.preprocess import preprocess
+        from ar_wordsearch.search import load_words, solve_grid_with_orientation
+        from ar_wordsearch.tracking import GridTracker, TrackerConfig
+
+        parser = build_arg_parser()
+        self.assertEqual(parser.parse_args([]).engine, "cv")
+        self.assertEqual(parser.parse_args(["--engine", "t6"]).engine, "t6")
+
+        words = load_words(DATA_DIR / "words.txt")
+        _, binary, scale = preprocess(self.ex2)
+
+        try:
+            set_t6_engine(True)
+            self.assertTrue(is_t6_engine())
+
+            grid = detect_grid(self.ex2, binary, scale)
+            self.assertIsNotNone(grid)
+            self.assertEqual((grid.rows, grid.cols), (12, 12))
+
+            sol = solve_grid_with_orientation(grid, words, self.bank, use_secondary_features=True)
+            self.assertEqual(sol.found_count, 8)
+            self.assertFalse(sol.outcomes["ROBOT"].found)
+
+            tracker = GridTracker(words, bank=self.bank, config=TrackerConfig(lock_frames=1, vote_frames=1))
+            res = tracker.update(self.ex2, binary, scale)
+            self.assertIsNotNone(res.t3_result)
+            self.assertEqual(res.t3_result.found_count, 8)
+            # Exercise live T6 TRACK step (RANSAC homography + occlusion check warp)
+            res_track = tracker.update(self.ex2, binary, scale)
+            self.assertEqual(res_track.state.value, "TRACK")
+            self.assertIsNotNone(res_track.corners)
+
+            warped_w = res.cols * res.cell_size
+            warped_h = res.rows * res.cell_size
+            smoother = PoseSmoother()
+            sm_corners, _, H_r2c = smoother.update(res.corners, warped_w, warped_h)
+            cache = AROverlayCache()
+            ov_bgr, ov_alpha, color_map = cache.get_overlay(
+                res.rows, res.cols, res.cell_size, words, res.t3_result.unrotated_outcomes
+            )
+            ar_frame = project_ar_overlay(self.ex2, ov_bgr, ov_alpha, H_r2c, sm_corners, None)
+            self.assertFalse(np.array_equal(ar_frame, self.ex2))
+
+            bar_frame = draw_status_bar(
+                ar_frame, words, res.t3_result.outcomes, color_map, res.state, 10.0, engine="t6"
+            )
+            self.assertGreater(bar_frame.shape[0], ar_frame.shape[0])
+            self.assertEqual(bar_frame.shape[1], ar_frame.shape[1])
+            self.assertEqual(len(build_word_color_map(words)), len(words))
+        finally:
+            set_t6_engine(False)
+        self.assertFalse(is_t6_engine())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,10 +19,30 @@ from .morphology import (
     make_structuring_element,
     opening,
 )
-from .template_matching import match_template_ncc, match_template_ssd
+from .template_matching import (
+    match_patches_ncc_batch,
+    match_template_ncc,
+    match_template_ssd,
+)
 from .warp import warp_perspective_bilinear
 
+_USE_T6_ENGINE: bool = False
+
+
+def set_t6_engine(enabled: bool) -> None:
+    """Enable or disable live routing of core operations through T6 pure-NumPy modules."""
+    global _USE_T6_ENGINE
+    _USE_T6_ENGINE = bool(enabled)
+
+
+def is_t6_engine() -> bool:
+    """Return True when the live T6 pure-NumPy backend is active."""
+    return _USE_T6_ENGINE
+
+
 __all__ = [
+    "is_t6_engine",
+    "set_t6_engine",
     "normalize_points",
     "apply_homography",
     "reprojection_errors",
@@ -30,6 +50,7 @@ __all__ = [
     "find_homography_ransac",
     "warp_perspective_bilinear",
     "match_template_ncc",
+    "match_patches_ncc_batch",
     "match_template_ssd",
     "make_structuring_element",
     "erode",

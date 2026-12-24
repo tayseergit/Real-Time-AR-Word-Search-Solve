@@ -107,8 +107,16 @@ def illumination_normalize(gray: np.ndarray) -> np.ndarray:
     sh, sw = max(16, h // 2), max(16, w // 2)
     small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
     ksize = min(31, max(13, int(round(min(sh, sw) / 14.0)) | 1))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
+    from .from_scratch import is_t6_engine
+
+    if is_t6_engine():
+        from .from_scratch.morphology import closing, make_structuring_element
+
+        kernel = make_structuring_element("ellipse", (ksize, ksize))
+        bg_small = closing(small, kernel)
+    else:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
     bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
     norm = np.clip(
         (gray.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0)) * 235.0,
@@ -199,6 +207,21 @@ def compute_cell_similarity(
     cell_h = h / float(rows)
     cell_w = w / float(cols)
     shift_pad = 3
+    from .from_scratch import is_t6_engine
+
+    use_t6 = is_t6_engine()
+    if use_t6:
+        from .from_scratch.template_matching import match_template_ncc
+
+    def _ncc_max(haystack: np.ndarray, needle: np.ndarray) -> float:
+        if use_t6:
+            return float(match_template_ncc(haystack, needle, mode="ccoeff_normed").max())
+        return float(cv2.matchTemplate(haystack, needle, cv2.TM_CCOEFF_NORMED).max())
+
+    def _ncc_single(haystack: np.ndarray, needle: np.ndarray) -> float:
+        if use_t6:
+            return float(match_template_ncc(haystack, needle, mode="ccoeff_normed")[0, 0])
+        return float(cv2.matchTemplate(haystack, needle, cv2.TM_CCOEFF_NORMED)[0, 0])
 
     occluded = np.zeros((rows, cols), dtype=bool)
     # Fast vectorized aligned ZNCC pass when grid divides evenly (e.g., rows*20 x cols*20)
@@ -230,7 +253,7 @@ def compute_cell_similarity(
             if a.shape[0] > 2 * shift_pad + 4 and a.shape[1] > 2 * shift_pad + 4:
                 ref_inner = a[shift_pad:-shift_pad, shift_pad:-shift_pad]
                 if float(ref_inner.std()) >= 6.0:
-                    ncc = float(cv2.matchTemplate(b, ref_inner, cv2.TM_CCOEFF_NORMED).max())
+                    ncc = _ncc_max(b, ref_inner)
                 else:
                     ncc = float(aligned_ncc[r, c])
             else:
@@ -259,11 +282,11 @@ def compute_cell_similarity(
             if a.shape[0] > 2 * shift_pad + 4 and a.shape[1] > 2 * shift_pad + 4:
                 ref_inner = a[shift_pad:-shift_pad, shift_pad:-shift_pad]
                 if float(ref_inner.std()) >= 6.0:
-                    ncc = float(cv2.matchTemplate(b, ref_inner, cv2.TM_CCOEFF_NORMED).max())
+                    ncc = _ncc_max(b, ref_inner)
                 else:
-                    ncc = float(cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED)[0, 0])
+                    ncc = _ncc_single(b, a)
             else:
-                ncc = float(cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED)[0, 0])
+                ncc = _ncc_single(b, a)
             if ncc < occluded_thresh:
                 occluded[r, c] = True
 
@@ -535,9 +558,25 @@ class GridTracker:
         good_curr = next_pts[good].astype(np.float32)
         good_ref = self._ref_pts[good].astype(np.float32)
 
-        H_ref_to_curr, inlier_mask = cv2.findHomography(
-            good_ref, good_curr, cv2.RANSAC, self.config.ransac_reproj_thresh
-        )
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.homography import find_homography_ransac
+
+            H_ref_to_curr, inlier_mask_bool = find_homography_ransac(
+                good_ref.reshape(-1, 2),
+                good_curr.reshape(-1, 2),
+                reproj_thresh=self.config.ransac_reproj_thresh,
+            )
+            inlier_mask = (
+                inlier_mask_bool.astype(np.uint8).reshape(-1, 1)
+                if inlier_mask_bool is not None
+                else None
+            )
+        else:
+            H_ref_to_curr, inlier_mask = cv2.findHomography(
+                good_ref, good_curr, cv2.RANSAC, self.config.ransac_reproj_thresh
+            )
         if H_ref_to_curr is None or inlier_mask is None:
             return False, None, None, None, num_tracked, 0, 0.0
 
@@ -762,9 +801,16 @@ class GridTracker:
         self._last_refine_frame = self._track_frame_idx
 
         w_w, w_h = self._warped_size()
-        warped_bgr = cv2.warpPerspective(
-            frame_full, H_c2r, (w_w, w_h), flags=cv2.INTER_LINEAR
-        )
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.warp import warp_perspective_bilinear
+
+            warped_bgr = warp_perspective_bilinear(frame_full, H_c2r, (w_w, w_h))
+        else:
+            warped_bgr = cv2.warpPerspective(
+                frame_full, H_c2r, (w_w, w_h), flags=cv2.INTER_LINEAR
+            )
         warped_gray = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2GRAY)
         sharpness = measure_sharpness(warped_gray)
         if sharpness < self.config.blur_thresh:
@@ -1127,12 +1173,21 @@ class GridTracker:
                         [[scale_20, 0.0, 0.0], [0.0, scale_20, 0.0], [0.0, 0.0, 1.0]],
                         dtype=np.float64,
                     )
-                    curr_small = cv2.warpPerspective(
-                        curr_gray,
-                        S_20 @ H_c2r,
-                        (self._cols * 20, self._rows * 20),
-                        flags=cv2.INTER_LINEAR,
-                    )
+                    from .from_scratch import is_t6_engine
+
+                    if is_t6_engine():
+                        from .from_scratch.warp import warp_perspective_bilinear
+
+                        curr_small = warp_perspective_bilinear(
+                            curr_gray, S_20 @ H_c2r, (self._cols * 20, self._rows * 20)
+                        )
+                    else:
+                        curr_small = cv2.warpPerspective(
+                            curr_gray,
+                            S_20 @ H_c2r,
+                            (self._cols * 20, self._rows * 20),
+                            flags=cv2.INTER_LINEAR,
+                        )
                     occ_mask, mismatch_ratio = compute_cell_similarity(
                         self._ref_warped_norm,
                         curr_small,

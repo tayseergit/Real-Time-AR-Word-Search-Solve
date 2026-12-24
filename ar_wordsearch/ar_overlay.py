@@ -64,8 +64,16 @@ class PoseSmoother:
             [[0, 0], [warped_w, 0], [warped_w, warped_h], [0, warped_h]],
             dtype=np.float32,
         )
-        H_curr_to_ref = cv2.getPerspectiveTransform(self._smoothed, warped_corners)
-        H_ref_to_curr = cv2.getPerspectiveTransform(warped_corners, self._smoothed)
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.homography import compute_homography_dlt
+
+            H_curr_to_ref = compute_homography_dlt(self._smoothed, warped_corners)
+            H_ref_to_curr = compute_homography_dlt(warped_corners, self._smoothed)
+        else:
+            H_curr_to_ref = cv2.getPerspectiveTransform(self._smoothed, warped_corners)
+            H_ref_to_curr = cv2.getPerspectiveTransform(warped_corners, self._smoothed)
         return self._smoothed.copy(), H_curr_to_ref, H_ref_to_curr
 
 
@@ -367,12 +375,24 @@ def build_occlusion_alpha_mask(
         and ref_warped_bgr is not None
         and ref_warped_bgr.shape[:2] == (warped_h, warped_w)
     ):
-        curr_warped = cv2.warpPerspective(
-            frame_bgr, H_curr_to_ref, (warped_w, warped_h), flags=cv2.INTER_LINEAR
-        )
-        # Chromatic / luminance foreground difference inside a 1-cell neighborhood of occluded cells
-        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cell_size | 1, cell_size | 1))
-        near_occ = cv2.dilate((cell_mask > 0.5).astype(np.uint8), dil_k) > 0
+        from .from_scratch import is_t6_engine
+
+        if is_t6_engine():
+            from .from_scratch.morphology import closing, dilate, make_structuring_element
+            from .from_scratch.warp import warp_perspective_bilinear
+
+            curr_warped = warp_perspective_bilinear(
+                frame_bgr, H_curr_to_ref, (warped_w, warped_h)
+            )
+            dil_k = make_structuring_element("ellipse", (cell_size | 1, cell_size | 1))
+            near_occ = dilate((cell_mask > 0.5).astype(np.uint8), dil_k) > 0
+        else:
+            curr_warped = cv2.warpPerspective(
+                frame_bgr, H_curr_to_ref, (warped_w, warped_h), flags=cv2.INTER_LINEAR
+            )
+            # Chromatic / luminance foreground difference inside a 1-cell neighborhood of occluded cells
+            dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cell_size | 1, cell_size | 1))
+            near_occ = cv2.dilate((cell_mask > 0.5).astype(np.uint8), dil_k) > 0
 
         # Paper is near-achromatic; hands/pens have higher saturation or strong luminance change
         curr_sat = np.max(curr_warped, axis=2).astype(np.int16) - np.min(curr_warped, axis=2).astype(np.int16)
@@ -385,8 +405,12 @@ def build_occlusion_alpha_mask(
 
         fine_bin = ((sat_jump | lum_drop) & near_occ).astype(np.uint8) * 255
         if np.any(fine_bin):
-            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-            fine_bin = cv2.morphologyEx(fine_bin, cv2.MORPH_CLOSE, close_k)
+            if is_t6_engine():
+                close_k = make_structuring_element("ellipse", (9, 9))
+                fine_bin = closing(fine_bin, close_k)
+            else:
+                close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                fine_bin = cv2.morphologyEx(fine_bin, cv2.MORPH_CLOSE, close_k)
             combined = np.maximum(cell_mask, fine_bin.astype(np.float32) / 255.0)
 
     # Smooth feather at occlusion boundary while keeping occluded cell interiors fully suppressed
@@ -423,33 +447,50 @@ def project_ar_overlay(
     T_roi = np.array([[1.0, 0.0, -float(x0)], [0.0, 1.0, -float(y0)], [0.0, 0.0, 1.0]], dtype=np.float64)
     H_roi = T_roi @ np.asarray(H_ref_to_curr, dtype=np.float64)
 
-    # Pure C++ OpenCV ROI warps + uint8 multiply/add blend (~5x faster than NumPy float/mask blend)
-    warped_bgr = cv2.warpPerspective(
-        overlay_bgr,
-        H_roi,
-        (roi_w, roi_h),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-    warped_a = cv2.warpPerspective(
-        overlay_alpha,
-        H_roi,
-        (roi_w, roi_h),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-    if occlusion_mask is not None and float(occlusion_mask.max()) > 1e-3:
-        warped_occ = cv2.warpPerspective(
-            occlusion_mask,
+    from .from_scratch import is_t6_engine
+
+    if is_t6_engine():
+        from .from_scratch.warp import warp_perspective_bilinear
+
+        warped_bgr = warp_perspective_bilinear(
+            overlay_bgr, H_roi, (roi_w, roi_h), border_value=0
+        )
+        warped_a = warp_perspective_bilinear(
+            overlay_alpha, H_roi, (roi_w, roi_h), border_value=0
+        )
+        if occlusion_mask is not None and float(occlusion_mask.max()) > 1e-3:
+            warped_occ = warp_perspective_bilinear(
+                occlusion_mask, H_roi, (roi_w, roi_h), border_value=0
+            )
+            warped_a = warped_a * (1.0 - np.clip(warped_occ, 0.0, 1.0))
+    else:
+        # Pure C++ OpenCV ROI warps + uint8 multiply/add blend (~5x faster than NumPy float/mask blend)
+        warped_bgr = cv2.warpPerspective(
+            overlay_bgr,
             H_roi,
             (roi_w, roi_h),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=0,
         )
-        warped_a = warped_a * (1.0 - np.clip(warped_occ, 0.0, 1.0))
+        warped_a = cv2.warpPerspective(
+            overlay_alpha,
+            H_roi,
+            (roi_w, roi_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        if occlusion_mask is not None and float(occlusion_mask.max()) > 1e-3:
+            warped_occ = cv2.warpPerspective(
+                occlusion_mask,
+                H_roi,
+                (roi_w, roi_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            warped_a = warped_a * (1.0 - np.clip(warped_occ, 0.0, 1.0))
 
     a_u8 = np.clip(warped_a * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
     a3 = cv2.merge((a_u8, a_u8, a_u8))
@@ -526,6 +567,7 @@ def draw_status_bar(
     fps: float,
     mode: str = "classic",
     path_index: int = 0,
+    engine: str = "cv",
 ) -> np.ndarray:
     """Append an integrated bottom status bar showing found/missing words, state, and FPS."""
     w = frame_bgr.shape[1]
@@ -542,8 +584,8 @@ def draw_status_bar(
         else:
             missing_words.append(wk)
 
-    # Reserve right side of row 1 for optional WASLA [n] + STATE + FPS badges
-    right_reserve = 325 if mode == "wasla" else 230
+    # Reserve right side of row 1 for optional WASLA [n] + CV/T6 [t] + STATE + FPS badges
+    right_reserve = 400 if mode == "wasla" else 305
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     def _layout_pills(items: list[tuple[str, tuple[int, int, int], Optional[tuple[int, int, int]]]],
@@ -626,10 +668,21 @@ def draw_status_bar(
     state_w = stw + 16
     state_x = max(10, fps_x - state_w - 10)
     _draw_pill(bar, state_label, state_x, 8, fill_bgr=(30, 30, 30), border_bgr=state_color, text_bgr=state_color)
+    next_right_x = state_x
+    if engine == "t6":
+        eng_label = "T6 [t]"
+        eng_fill, eng_border, eng_text = (35, 55, 95), (0, 165, 255), (110, 215, 255)
+    else:
+        eng_label = "CV [t]"
+        eng_fill, eng_border, eng_text = (40, 50, 40), (120, 190, 120), (180, 235, 180)
+    (etw, _), _ = cv2.getTextSize(eng_label, font, 0.45, 1)
+    eng_x = max(10, next_right_x - (etw + 16) - 8)
+    _draw_pill(bar, eng_label, eng_x, 8, fill_bgr=eng_fill, border_bgr=eng_border, text_bgr=eng_text)
+    next_right_x = eng_x
     if mode == "wasla":
         mode_label = "WASLA [n]"
         (mtw, _), _ = cv2.getTextSize(mode_label, font, 0.45, 1)
-        mode_x = max(10, state_x - (mtw + 16) - 8)
+        mode_x = max(10, next_right_x - (mtw + 16) - 8)
         _draw_pill(bar, mode_label, mode_x, 8, fill_bgr=(60, 45, 30), border_bgr=(240, 190, 70), text_bgr=(240, 210, 120))
 
     # Draw NOT FOUND section (if any)
