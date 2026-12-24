@@ -17,6 +17,7 @@ from .ar_overlay import (
 from .arabic_ocr import ArabicTemplateBank
 from .arabic_render import has_arabic
 from .debug import PreprocessControls
+from .free_path import solve_grid_free_path_with_orientation
 from .grid import detect_grid, draw_grid_overlay, draw_warped_grid
 from .ocr import TemplateBank
 from .preprocess import preprocess
@@ -76,6 +77,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="puzzle alphabet language (auto-detected from words file by default)")
     parser.add_argument("--level", choices=("t1", "t2", "t3", "t4", "t5"), default="t5",
                         help="last processing stage to run (default: t5)")
+    parser.add_argument("--mode", choices=("classic", "wasla"), default="classic",
+                        help="word search mode: classic (straight lines) or wasla (free-path bending words)")
     parser.add_argument("--mirror", action="store_true",
                         help="horizontally flip input frames (for mirrored webcams)")
     parser.add_argument("--square", action="store_true",
@@ -137,9 +140,9 @@ def main():
     color_map = build_word_color_map(words)
     if args.level in ("t4", "t5"):
         cfg = (
-            TrackerConfig(lock_frames=1, vote_frames=1)
+            TrackerConfig(lock_frames=1, vote_frames=1, search_mode=args.mode)
             if video.images
-            else TrackerConfig()
+            else TrackerConfig(search_mode=args.mode)
         )
         tracker = GridTracker(words, bank=template_bank, config=cfg)
     if args.level == "t5":
@@ -150,6 +153,7 @@ def main():
     single_image = len(video.images) == 1
     needs_redraw = False
     paused = False
+    path_index = 0
     frame = None
     binary = None
     last_t4_result = None
@@ -201,9 +205,14 @@ def main():
                         grid = detect_grid(frame, binary, scale)
                 if args.level == "t3" and grid is not None and template_bank is not None:
                     with profiler.stage("t3"):
-                        t3_result = solve_grid_with_orientation(
-                            grid, words, template_bank, use_secondary_features=True
-                        )
+                        if args.mode == "wasla":
+                            t3_result = solve_grid_free_path_with_orientation(
+                                grid, words, template_bank, use_secondary_features=True
+                            )
+                        else:
+                            t3_result = solve_grid_with_orientation(
+                                grid, words, template_bank, use_secondary_features=True
+                            )
                 elif args.level in ("t4", "t5") and tracker is not None:
                     if not paused:
                         if video.images:
@@ -244,6 +253,8 @@ def main():
                                 t4_result.cell_size,
                                 words,
                                 t3_result.unrotated_outcomes,
+                                mode=args.mode,
+                                path_index=path_index,
                             )
                             occ_mask = build_occlusion_alpha_mask(
                                 t4_result.rows,
@@ -268,12 +279,14 @@ def main():
                             color_map,
                             t4_result.state,
                             profiler.fps(),
+                            mode=args.mode,
+                            path_index=path_index,
                         )
                         cv2.imshow(WINDOW, view)
                         if debug_mode:
                             cv2.imshow("Binary", binary)
                             if grid is not None and t3_result is not None:
-                                cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
+                                cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result, path_index=path_index))
                     else:
                         view = frame.copy()  # keep the original clean
                         if args.level in ("t2", "t3"):
@@ -303,7 +316,10 @@ def main():
                         if args.level == "t2" and grid is not None:
                             cv2.imshow("Warped Grid", draw_warped_grid(grid))
                         elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
-                            cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
+                            cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result, path_index=path_index))
+
+                if single_image and frame is not None and not paused:
+                    paused = True
 
                 if single_image and frame is not None and not paused:
                     paused = True
@@ -316,12 +332,17 @@ def main():
                 profiler.skip()
             elif key == ord("r") and tracker is not None:
                 tracker.reset()
+                path_index = 0
                 last_t4_result = None
                 if smoother is not None:
                     smoother.reset()
                 if overlay_cache is not None:
                     overlay_cache.reset()
                 print("Tracker reset to SEARCH")
+            elif key == ord("n") and args.mode == "wasla":
+                path_index += 1
+                needs_redraw = True
+                print(f"Switched to alternate path index: {path_index}")
             elif key == ord("d") and args.level == "t5":
                 debug_mode = not debug_mode
                 needs_redraw = True

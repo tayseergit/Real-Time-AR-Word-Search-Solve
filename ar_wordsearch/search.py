@@ -371,15 +371,19 @@ def _unrotate_outcomes(
                 unrotate_cell(r, c, orig_rows, orig_cols, rotation_deg)
                 for r, c in m.cells
             )
-            if len(orig_cells) >= 2:
-                dr = orig_cells[1][0] - orig_cells[0][0]
-                dc = orig_cells[1][1] - orig_cells[0][1]
+            if m.direction_name == "PATH":
+                dr, dc = 0, 0
+                dname = "PATH"
             else:
-                dr, dc = m.direction
-            dname = next(
-                (name for r_d, c_d, name in DIRECTIONS_8 if (r_d, c_d) == (dr, dc)),
-                m.direction_name,
-            )
+                if len(orig_cells) >= 2:
+                    dr = orig_cells[1][0] - orig_cells[0][0]
+                    dc = orig_cells[1][1] - orig_cells[0][1]
+                else:
+                    dr, dc = m.direction
+                dname = next(
+                    (name for r_d, c_d, name in DIRECTIONS_8 if (r_d, c_d) == (dr, dc)),
+                    m.direction_name,
+                )
             orig_subs = tuple(
                 CellSubstitution(
                     row=unrotate_cell(s.row, s.col, orig_rows, orig_cols, rotation_deg)[0],
@@ -483,6 +487,7 @@ def solve_grid_with_orientation(
 def draw_t3_warped(
     grid: GridDetectionResult,
     result: OrientationSearchResult,
+    path_index: int = 0,
 ) -> np.ndarray:
     """Visualize T3 recognized letters, low-confidence cells, and found words on warped grid."""
     rot_code = dict(ROTATION_CODES)[result.rotation_deg]
@@ -491,22 +496,51 @@ def draw_t3_warped(
     cs_y = h / float(result.rows)
     cs_x = w / float(result.cols)
 
-    # 1. Draw translucent word highlight strokes
+    # 1. Draw translucent word highlight strokes (or polylines for free-path matches)
     overlay = base.copy()
     word_list = list(result.outcomes.keys())
+    path_markers: list[tuple[tuple[int, int], tuple[int, int], int, tuple[int, int, int]]] = []
     for idx, word in enumerate(word_list):
         outcome = result.outcomes[word]
         color = WORD_COLORS[idx % len(WORD_COLORS)]
-        for match in outcome.matches:
-            r0, c0 = match.cells[0]
-            r1, c1 = match.cells[-1]
-            p0 = (int(round((c0 + 0.5) * cs_x)), int(round((r0 + 0.5) * cs_y)))
-            p1 = (int(round((c1 + 0.5) * cs_x)), int(round((r1 + 0.5) * cs_y)))
-            thickness = max(10, int(round(0.45 * min(cs_x, cs_y))))
-            cv2.line(overlay, p0, p1, color, thickness, cv2.LINE_AA)
-            if match.is_uncertain:
-                cv2.line(overlay, p0, p1, (0, 165, 255), 2, cv2.LINE_AA)
+        if not outcome.matches:
+            continue
+        is_free_path = any(m.direction_name == "PATH" for m in outcome.matches)
+        active_matches = (
+            (outcome.matches[path_index % len(outcome.matches)],)
+            if is_free_path
+            else outcome.matches
+        )
+        thickness = max(10, int(round(0.45 * min(cs_x, cs_y))))
+        for match in active_matches:
+            if is_free_path and len(match.cells) >= 2:
+                pts = [
+                    (int(round((c + 0.5) * cs_x)), int(round((r + 0.5) * cs_y)))
+                    for r, c in match.cells
+                ]
+                for i in range(len(pts) - 1):
+                    cv2.line(overlay, pts[i], pts[i + 1], color, thickness, cv2.LINE_AA)
+                for p in pts:
+                    cv2.circle(overlay, p, max(4, thickness // 2), color, -1, cv2.LINE_AA)
+                if match.is_uncertain:
+                    for i in range(len(pts) - 1):
+                        cv2.line(overlay, pts[i], pts[i + 1], (0, 165, 255), 2, cv2.LINE_AA)
+                path_markers.append((pts[0], pts[-1], len(pts), color))
+            else:
+                r0, c0 = match.cells[0]
+                r1, c1 = match.cells[-1]
+                p0 = (int(round((c0 + 0.5) * cs_x)), int(round((r0 + 0.5) * cs_y)))
+                p1 = (int(round((c1 + 0.5) * cs_x)), int(round((r1 + 0.5) * cs_y)))
+                cv2.line(overlay, p0, p1, color, thickness, cv2.LINE_AA)
+                if match.is_uncertain:
+                    cv2.line(overlay, p0, p1, (0, 165, 255), 2, cv2.LINE_AA)
     vis = cv2.addWeighted(overlay, 0.42, base, 0.58, 0)
+    for p_start, p_end, length, color in path_markers:
+        cv2.circle(vis, p_start, 9, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(vis, p_start, 9, color, 2, cv2.LINE_AA)
+        cv2.putText(vis, "1", (p_start[0] - 4, p_start[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (20, 20, 20), 1, cv2.LINE_AA)
+        cv2.circle(vis, p_end, 9, color, -1, cv2.LINE_AA)
+        cv2.putText(vis, str(length), (p_end[0] - 4 * len(str(length)), p_end[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
 
     # 2. Draw cell grid, recognized letters, and low-confidence markers
     for r in range(result.rows):

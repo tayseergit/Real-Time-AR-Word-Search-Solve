@@ -181,6 +181,24 @@ python -m ar_wordsearch.eval_t6 --tests-dir "C:\Users\Pro\Desktop\Tests" --outpu
 
 الأجوبة النظرية القصيرة للمناقشة الفردية موجودة في `T6_THEORY.md`.
 
+## المهمة الإضافية B2 (الكلمات المنعطفة بأسلوب وصلة / Free-Path)
+
+تعمّم `B2` محرك البحث والرسم لدعم الكلمات المنعطفة بين الخلايا الثماني المجاورة دون إعادة استخدام أي خلية باستعمال `Trie + Backtracking`، مع عرض مسار واحد لكل كلمة ورسم `Polyline` مع أسهم اتجاه ورقمي البداية والنهاية (`1` و`N`) وإسقاطه على الورقة بالواقع المعزز، ودعم التنقل بين المسارات البديلة بالمفتاح `n`:
+
+```bat
+python -m ar_wordsearch --source data/wasla --words data/wasla/words_wasla_10x10.txt --mode wasla
+```
+
+أو على الكاميرا الحية:
+
+```bat
+python -m ar_wordsearch --source 0 --words data/wasla/words_wasla_10x10.txt --mode wasla
+```
+
+لتشغيل تقييم `B2` (زمن البحث على `16×16` وعشر كلمات، والتدوير الرباعي، وتجارب الأوراق المنعطفة) وحفظ النتائج والصور في `results/b2/`:
+
+```bat
+python -m ar_wordsearch.eval_b2 --tests-dir "C:\Users\Pro\Desktop\Tests" --output results/b2
 ## المهمة الإضافية B1 (دعم الحروف العربية)
 
 تدعم `B1` ألغاز الحروف العربية المنفصلة (`28` حرفًا) وملفات الكلمات `UTF-8` بقراءة من اليمين إلى اليسار مع البحث في الاتجاهات الثمانية، وتستخدم `Pillow` للرسم فقط (كما سمح الأستاذ) مع تصنيف كلاسيكي من خطوتين (فصل جسم الحرف عن النقاط بـ `Connected Components` ثم مطابقة الجسم بـ `Template Matching` وحسم الحرف من عدد النقاط وموضعها):
