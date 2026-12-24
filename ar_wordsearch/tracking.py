@@ -130,10 +130,23 @@ def illumination_normalize(gray: np.ndarray) -> np.ndarray:
 def binarize_warped(
     warped_bgr: np.ndarray,
     use_illumination_norm: bool = True,
+    is_arabic: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return (gray_for_sharpness, binary_inv) from a warped BGR grid."""
     gray = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2GRAY)
     proc = illumination_normalize(gray) if use_illumination_norm else gray
+    if is_arabic:
+        # Mild unsharp mask + tighter local window keeps small dots separated and loops open
+        sharp = cv2.addWeighted(proc, 1.35, cv2.GaussianBlur(proc, (3, 3), 0), -0.35, 0)
+        binary = cv2.adaptiveThreshold(
+            sharp,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            17,
+            15,
+        )
+        return gray, binary
     binary = cv2.adaptiveThreshold(
         proc,
         255,
@@ -158,6 +171,7 @@ def detect_grid_robust(
     scale: float,
     settings: Optional[PreprocessSettings] = None,
     use_illumination_norm: bool = True,
+    is_arabic: bool = False,
 ) -> Optional[GridDetectionResult]:
     """Run T2 grid detection with illumination-normalized fallback for heavy shadows."""
     grid = detect_grid(frame_full, binary_small, scale)
@@ -183,7 +197,9 @@ def detect_grid_robust(
         grid = detect_grid(frame_full, alt_bin, scale)
 
     if grid is not None and use_illumination_norm:
-        _, clean_bin = binarize_warped(grid.warped, use_illumination_norm=True)
+        _, clean_bin = binarize_warped(
+            grid.warped, use_illumination_norm=True, is_arabic=is_arabic
+        )
         grid.warped_binary = clean_bin
     return grid
 
@@ -656,7 +672,9 @@ class GridTracker:
         Returns (sharpness, is_blurry, search_ran).
         """
         warped_gray, warped_bin = binarize_warped(
-            grid.warped, use_illumination_norm=self.config.use_illumination_norm
+            grid.warped,
+            use_illumination_norm=self.config.use_illumination_norm,
+            is_arabic=(getattr(self.bank, "lang", "en") == "ar"),
         )
         grid.warped_binary = warped_bin
         sharpness = measure_sharpness(warped_gray)
@@ -825,7 +843,9 @@ class GridTracker:
             return sharpness, False
 
         warped_gray, warped_bin = binarize_warped(
-            warped_bgr, use_illumination_norm=self.config.use_illumination_norm
+            warped_bgr,
+            use_illumination_norm=self.config.use_illumination_norm,
+            is_arabic=(getattr(self.bank, "lang", "en") == "ar"),
         )
         self._refine_votes += 1
         self.refine_runs += 1
@@ -1009,6 +1029,7 @@ class GridTracker:
                 scale,
                 settings=settings,
                 use_illumination_norm=self.config.use_illumination_norm,
+                is_arabic=(getattr(self.bank, "lang", "en") == "ar"),
             )
             if grid is not None:
                 active_grid = grid
@@ -1043,6 +1064,7 @@ class GridTracker:
                 scale,
                 settings=settings,
                 use_illumination_norm=self.config.use_illumination_norm,
+                is_arabic=(getattr(self.bank, "lang", "en") == "ar"),
             )
             if grid is None:
                 self._reset_internal()
@@ -1118,6 +1140,7 @@ class GridTracker:
                     scale,
                     settings=settings,
                     use_illumination_norm=self.config.use_illumination_norm,
+                    is_arabic=(getattr(self.bank, "lang", "en") == "ar"),
                 )
                 if grid is not None and (grid.rows, grid.cols) == (self._rows, self._cols):
                     self._corners = grid.corners

@@ -27,7 +27,7 @@ from .profiler import Profiler
 from .search import draw_t3_warped, load_words, solve_grid_with_orientation
 from .settings import PreprocessSettings, load_latest_settings
 from .source import VideoSource
-from .tracking import GridTracker, TrackerConfig, TrackerState, draw_t4_hud
+from .tracking import GridTracker, TrackerConfig, TrackerState, binarize_warped, draw_t4_hud
 
 WINDOW = "AR Word Search"
 SNAPSHOTS = Path("snapshots")
@@ -256,6 +256,10 @@ def main():
                         grid = detect_grid(frame, binary, scale)
                 if args.level == "t3" and grid is not None and template_bank is not None:
                     with profiler.stage("t3"):
+                        if active_lang == "ar":
+                            _, grid.warped_binary = binarize_warped(
+                                grid.warped, use_illumination_norm=True, is_arabic=True
+                            )
                         if args.mode == "wasla":
                             t3_result = solve_grid_free_path_with_orientation(
                                 grid, words, template_bank, use_secondary_features=True

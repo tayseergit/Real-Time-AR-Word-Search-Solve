@@ -11,6 +11,7 @@ from ar_wordsearch.ocr import (
     CellPrediction,
     GridReadResult,
     TemplateBank,
+    classify_cell,
     extract_letter_patch,
     read_grid,
 )
@@ -231,6 +232,52 @@ class TestT3LetterRecognitionAndSearch(unittest.TestCase):
                 )
                 self.assertEqual(sol.outcomes["ROBOT"].status, "not_found")
                 self.assertEqual(sol.unrotated_outcomes["ROBOT"].status, "not_found")
+
+    def test_tilted_h_vs_n_and_q_vs_o_disambiguation(self):
+        # Verify OpenCV fonts (clean and tilted 5 deg) never flip H->N or Q->O
+        for font_id in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
+            for ch in ("H", "N", "Q", "O"):
+                for tilt in (0, 5):
+                    canvas = np.zeros((64, 64), dtype=np.uint8)
+                    (tw, th), _ = cv2.getTextSize(ch, font_id, 1.3, 2)
+                    cv2.putText(
+                        canvas, ch, ((64 - tw) // 2, (64 + th) // 2),
+                        font_id, 1.3, 255, 2, cv2.LINE_AA,
+                    )
+                    if tilt:
+                        M = cv2.getRotationMatrix2D((32, 32), tilt, 1.0)
+                        canvas = cv2.warpAffine(canvas, M, (64, 64))
+                    _, binary = cv2.threshold(canvas, 110, 255, cv2.THRESH_BINARY)
+                    pred = classify_cell(binary, 0, 0, self.bank, use_secondary_features=True)
+                    self.assertEqual(
+                        pred.letter, ch,
+                        f"cv2 font={font_id} tilt={tilt} expected {ch} got {pred.letter} ({pred.candidates})",
+                    )
+
+        # Also check Windows Arial (clean and tilted 5 deg) when available
+        arial_path = Path("C:/Windows/Fonts/arial.ttf")
+        if arial_path.is_file():
+            try:
+                from PIL import Image, ImageDraw, ImageFont
+            except ImportError:
+                return
+            font = ImageFont.truetype(str(arial_path), 30)
+            for ch, tilt in (("H", 5), ("N", 0), ("Q", 0), ("O", 0), ("O", 5)):
+                pil = Image.new("L", (48, 48), 0)
+                draw = ImageDraw.Draw(pil)
+                bbox = draw.textbbox((0, 0), ch, font=font)
+                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                draw.text(((48 - tw) // 2 - bbox[0], (48 - th) // 2 - bbox[1]), ch, fill=255, font=font)
+                arr = np.array(pil)
+                if tilt:
+                    M = cv2.getRotationMatrix2D((24, 24), tilt, 1.0)
+                    arr = cv2.warpAffine(arr, M, (48, 48))
+                _, binary = cv2.threshold(arr, 110, 255, cv2.THRESH_BINARY)
+                pred = classify_cell(binary, 0, 0, self.bank, use_secondary_features=True)
+                self.assertEqual(
+                    pred.letter, ch,
+                    f"Arial tilt={tilt} expected {ch} got {pred.letter} ({pred.candidates})",
+                )
 
 
 if __name__ == "__main__":

@@ -217,6 +217,65 @@ class TestB1ArabicSupport(unittest.TestCase):
         args = parser.parse_args(["--source", "0", "--words", "data/arabic/words_ar.txt", "--lang", "ar"])
         self.assertEqual(args.lang, "ar")
 
+    def test_kaf_dal_kha_qaf_dad_alef_hamza_and_gridline_robustness(self):
+        from PIL import Image, ImageDraw, ImageFont
+
+        from ar_wordsearch.arabic_ocr import classify_arabic_cell, segment_arabic_cell
+
+        arial = Path(r"C:\Windows\Fonts\arial.ttf")
+        if not arial.is_file():
+            self.skipTest("Arial font not installed")
+        font = ImageFont.truetype(str(arial), 34)
+
+        def _render(glyph: str, size: int = 56) -> np.ndarray:
+            canvas = Image.new("L", (size, size), 0)
+            draw = ImageDraw.Draw(canvas)
+            bbox = draw.textbbox((0, 0), glyph, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            draw.text(((size - tw) // 2 - bbox[0], (size - th) // 2 - bbox[1]), glyph, fill=255, font=font)
+            _, binary = cv2.threshold(np.asarray(canvas, dtype=np.uint8), 96, 255, cv2.THRESH_BINARY)
+            return binary
+
+        # 1. Arial target letters classify cleanly
+        for ch in ("ك", "د", "ذ", "خ", "ق", "ف", "و"):
+            pred = classify_arabic_cell(_render(ch), 0, 0, self.bank)
+            self.assertEqual(pred.letter, ch, f"Arial {ch} misclassified as {pred.letter} ({pred.candidates})")
+
+        # 2. Plump single dot (7x6) above ض must count as 1 dot (ض, not ش)
+        dad_bin = _render("ض", size=56)
+        seg_dad = segment_arabic_cell(dad_bin, crop_margin_ratio=0.0)
+        ys_d, xs_d = np.where(seg_dad.dots_mask > 0)
+        self.assertGreater(len(ys_d), 0)
+        dcx, dcy = int(round(float(xs_d.mean()))), int(round(float(ys_d.mean())))
+        dad_fat = dad_bin.copy()
+        dad_fat[max(0, dcy - 3):dcy + 3, max(0, dcx - 3):dcx + 4] = 255
+        pred_dad = classify_arabic_cell(dad_fat, 0, 0, self.bank)
+        self.assertEqual(pred_dad.letter, "ض", f"Plump-dot ض got {pred_dad.letter} ({pred_dad.candidates})")
+
+        # 3. Partial 1px border slivers must not become fake dots, and centered أ touching y=0 stays ا
+        alef_bin = _render("أ", size=48)
+        ys_a, xs_a = np.where(alef_bin > 0)
+        # Shift أ up to touch y=0 and add partial top/left 1px grid-line slivers
+        alef_shift = np.zeros_like(alef_bin)
+        shift_y = int(ys_a.min())
+        alef_shift[:48 - shift_y, :] = alef_bin[shift_y:, :]
+        alef_shift[0, 5:25] = 255
+        alef_shift[10:30, 0] = 255
+        pred_alef = classify_arabic_cell(alef_shift, 0, 0, self.bank)
+        self.assertEqual(pred_alef.letter, "ا", f"Edge-touching أ got {pred_alef.letter} ({pred_alef.candidates})")
+
+        # 4. Compact square-ish Kaf inner mark inside L-bowl classifies as ك
+        kaf_bin = np.zeros((48, 48), dtype=np.uint8)
+        # Simple isolated ك L-bowl + compact 6x6 inner hamza mark
+        kaf_bin[8:34, 28:32] = 255
+        kaf_bin[30:34, 12:32] = 255
+        kaf_bin[24:34, 12:15] = 255
+        kaf_bin[17:23, 18:24] = 255
+        seg_kaf = segment_arabic_cell(kaf_bin, crop_margin_ratio=0.0)
+        self.assertTrue(seg_kaf.has_kaf_mark)
+        pred_kaf = classify_arabic_cell(kaf_bin, 0, 0, self.bank)
+        self.assertEqual(pred_kaf.letter, "ك", f"Compact-mark ك got {pred_kaf.letter} ({pred_kaf.candidates})")
+
 
 if __name__ == "__main__":
     unittest.main()

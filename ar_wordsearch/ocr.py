@@ -39,6 +39,10 @@ class LetterFeatures:
     bottom_right_ink: float
     bottom_top_width_ratio: float
     mid_right_ink: float
+    tb_symmetry: float = 0.0
+    br_asymmetry: float = 0.0
+    n_diagonal_score: float = 0.0
+    mid_bar_ink: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,36 @@ def _compute_features(letter_mask: np.ndarray) -> LetterFeatures:
     br_region = ink_bool[y_br:, x_br:]
     bottom_right_ink = float(br_region.mean()) if br_region.size else 0.0
 
+    # Top-bottom mirror IoU symmetry (high for O/D/H/I/E/X; low for Q with descending tail)
+    flipped_tb = ink_bool[::-1, :]
+    tb_inter = int(np.count_nonzero(ink_bool & flipped_tb))
+    tb_union = int(np.count_nonzero(ink_bool | flipped_tb))
+    tb_symmetry = float(tb_inter) / float(max(1, tb_union))
+
+    # Bottom-right quadrant excess over the other 3 quadrants (Q tail vs symmetric O)
+    bl_q = float(ink_bool[y_br:, :max(1, bw - x_br)].mean())
+    tr_q = float(ink_bool[:max(1, bh - y_br), x_br:].mean())
+    tl_q = float(ink_bool[:max(1, bh - y_br), :max(1, bw - x_br)].mean())
+    br_asymmetry = bottom_right_ink - max(bl_q, tr_q, tl_q)
+
+    # Narrow interior (cols 30%..70%) diagonal vs middle crossbar (separates N vs H under tilt)
+    ix1 = int(0.30 * bw)
+    ix2 = max(ix1 + 2, int(0.70 * bw))
+    ixm = (ix1 + ix2) // 2
+    iy_t0 = int(0.08 * bh)
+    iy_t1 = max(iy_t0 + 1, int(0.38 * bh))
+    iy_b0 = min(bh - 1, int(0.62 * bh))
+    iy_b1 = max(iy_b0 + 1, int(0.92 * bh))
+    inner_tl = float(ink_bool[iy_t0:iy_t1, ix1:ixm].mean())
+    inner_tr = float(ink_bool[iy_t0:iy_t1, ixm:ix2].mean())
+    inner_bl = float(ink_bool[iy_b0:iy_b1, ix1:ixm].mean())
+    inner_br = float(ink_bool[iy_b0:iy_b1, ixm:ix2].mean())
+    n_diagonal_score = (inner_tl + inner_br) - (inner_tr + inner_bl)
+
+    iy_m0 = int(0.38 * bh)
+    iy_m1 = max(iy_m0 + 1, int(0.62 * bh))
+    mid_bar_ink = float(ink_bool[iy_m0:iy_m1, ix1:ix2].mean())
+
     # Bottom vs top horizontal span ratio (U vs V, T vs I, L vs I)
     q_top = ink_bool[:max(1, int(0.25 * bh)), :]
     q_bot = ink_bool[int(0.75 * bh):, :]
@@ -161,6 +195,10 @@ def _compute_features(letter_mask: np.ndarray) -> LetterFeatures:
         bottom_right_ink=bottom_right_ink,
         bottom_top_width_ratio=bottom_top_width_ratio,
         mid_right_ink=mid_right_ink,
+        tb_symmetry=tb_symmetry,
+        br_asymmetry=br_asymmetry,
+        n_diagonal_score=n_diagonal_score,
+        mid_bar_ink=mid_bar_ink,
     )
 
 
@@ -453,19 +491,25 @@ def apply_secondary_features(
             elif ar <= 0.90 and features.left_corners_ink >= 0.70 and features.lr_symmetry <= 0.66:
                 adjusted["W"] -= 0.05
 
-    # 3. O vs D vs Q (using left-right symmetry + sharp left corners + Q bottom-right tail)
-    if features.num_holes >= 1:
-        if features.left_corners_ink <= 0.30 and features.lr_symmetry >= 0.65:
-            adjusted["O"] += 0.055
-            adjusted["D"] -= 0.055
-        elif features.left_corners_ink >= 0.55 and features.lr_symmetry <= 0.78:
+    # 3. O vs D vs Q (gated on low center-interior ink so A/B/P/R are untouched)
+    if features.num_holes >= 1 and features.mid_bar_ink <= 0.28:
+        if features.left_corners_ink <= 0.32:
+            if (
+                features.tb_symmetry <= 0.66
+                or features.br_asymmetry >= 0.08
+                or (features.tb_symmetry <= 0.76 and features.br_asymmetry >= 0.06)
+            ):
+                adjusted["Q"] += 0.065
+                adjusted["O"] -= 0.050
+                adjusted["D"] -= 0.045
+            elif features.tb_symmetry >= 0.70 and features.lr_symmetry >= 0.62:
+                adjusted["O"] += 0.055
+                adjusted["D"] -= 0.055
+                adjusted["Q"] -= 0.045
+        elif features.left_corners_ink >= 0.50 and features.lr_symmetry <= 0.78:
             adjusted["D"] += 0.055
             adjusted["O"] -= 0.050
-
-        if features.bottom_right_ink >= 0.56 and features.lr_symmetry < 0.84:
-            adjusted["Q"] += 0.035
-        elif features.bottom_right_ink <= 0.38:
-            adjusted["Q"] -= 0.030
+            adjusted["Q"] -= 0.045
 
     # 4. I vs T (T is narrow at bottom; serifed or plain I has bottom_top_width_ratio ~ 1.0)
     if features.bottom_top_width_ratio >= 0.72:
@@ -475,14 +519,14 @@ def apply_secondary_features(
     elif features.bottom_top_width_ratio <= 0.48:
         adjusted["T"] += 0.035
 
-    # 5. N vs H (H is left-right symmetric; N is not)
+    # 5. N vs H (tilt-robust interior diagonal vs horizontal crossbar)
     if features.num_holes == 0:
-        if features.lr_symmetry <= 0.68:
-            adjusted["N"] += 0.040
-            adjusted["H"] -= 0.045
-        elif features.lr_symmetry >= 0.82:
-            adjusted["H"] += 0.030
-            adjusted["N"] -= 0.035
+        if features.n_diagonal_score >= 0.36:
+            adjusted["N"] += 0.050
+            adjusted["H"] -= 0.055
+        elif features.n_diagonal_score <= 0.16 and features.mid_bar_ink >= 0.28:
+            adjusted["H"] += 0.035
+            adjusted["N"] -= 0.045
 
     # 6. U vs V (V tapers sharply at the bottom)
     if features.bottom_top_width_ratio <= 0.55:

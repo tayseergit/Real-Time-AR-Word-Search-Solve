@@ -97,6 +97,8 @@ DEFAULT_ARABIC_FONTS: tuple[tuple[str, str], ...] = (
     ("CALIBRI", r"C:\Windows\Fonts\calibri.ttf"),
     ("SIMPO", r"C:\Windows\Fonts\simpo.ttf"),
     ("TIMES", r"C:\Windows\Fonts\times.ttf"),
+    ("ARIAL", r"C:\Windows\Fonts\arial.ttf"),
+    ("ARIAL_BOLD", r"C:\Windows\Fonts\arialbd.ttf"),
 )
 
 
@@ -113,6 +115,8 @@ class ArabicSegmentation:
     raw_dot_components: int
     features: LetterFeatures
     has_letter: bool
+    has_kaf_mark: bool = False
+    bot_right_half_ink: float = 0.0
 
 
 def _estimate_blob_dot_count(
@@ -130,10 +134,10 @@ def _estimate_blob_dot_count(
     if comp_w >= 5 and aspect >= 1.55:
         return 2
     # Merged triangular 3-dot blob (ش, ث) at 48px warp or low resolution:
-    # taller than a 2-dot bar and wider/taller than a single dot (<=4x4).
+    # bottom-heavy triangle (1 dot above, 2 below) unlike a symmetric blurred single dot.
     if (
         num_side_comps == 1
-        and rel_area >= 0.09
+        and rel_area >= 0.085
         and comp_w >= max(6, int(0.18 * body_max_dim))
         and comp_h >= max(5, int(0.15 * body_max_dim))
         and aspect <= 1.55
@@ -141,7 +145,7 @@ def _estimate_blob_dot_count(
         mid = max(1, comp_h // 2)
         top_ink = int(np.count_nonzero(comp_mask[:mid, :]))
         bot_ink = int(np.count_nonzero(comp_mask[mid:, :]))
-        if bot_ink >= 1.10 * max(1, top_ink) or (aspect >= 1.32 and comp_h >= 5) or (comp_w >= 6 and comp_h >= 5):
+        if bot_ink >= 1.35 * max(1, top_ink) or (aspect >= 1.32 and comp_h >= 6):
             return 3
     return 1
 
@@ -198,7 +202,7 @@ def segment_arabic_cell(
     cell_area = float(ch * cw)
     # Dot-safe minimum area so small 3x3 Tahoma/SegoeUI dots remain detectable at 48-96px cells
     min_dot_area = max(3, int(0.0008 * cell_area))
-    min_body_area = max(12, int(0.012 * cell_area))
+    min_body_area = max(10, int(0.008 * cell_area))
     cx_cell = 0.5 * cw
     cy_cell = 0.5 * ch
 
@@ -212,17 +216,18 @@ def segment_arabic_cell(
         if area < min_dot_area:
             continue
 
-        touches_edge = (x == 0) or (y == 0) or (x + bw >= cw) or (y + bh >= ch)
-        if touches_edge:
-            if (bw >= 0.72 * cw and bh <= max(5, int(0.18 * ch))) or (
-                bh >= 0.72 * ch and bw <= max(5, int(0.18 * cw))
-            ):
-                continue
+        touches_tb = (y == 0) or (y + bh >= ch)
+        touches_lr = (x == 0) or (x + bw >= cw)
+        if touches_tb and ((bh <= 2 and bw >= 5) or (bw >= 0.65 * cw and bh <= max(5, int(0.18 * ch)))):
+            continue
+        if touches_lr and ((bw <= 2 and bh >= 5) or (bh >= 0.65 * ch and bw <= max(5, int(0.18 * cw)))):
+            continue
 
         cx = float(centroids[lbl, 0])
         cy = float(centroids[lbl, 1])
         dist = float(np.hypot(cx - cx_cell, cy - cy_cell))
-        if touches_edge and dist > 0.44 * min(ch, cw) and area < 0.08 * cell_area:
+        # Reject left/right border corner clutter, but preserve top/bottom dots aligned with the cell center
+        if touches_lr and dist > 0.44 * min(ch, cw) and area < 0.08 * cell_area:
             continue
 
         score = float(area) / (1.0 + 0.05 * dist)
@@ -255,6 +260,8 @@ def segment_arabic_cell(
     above_blobs = []
     below_blobs = []
     raw_dot_count = 0
+    has_kaf_mark = False
+    is_alef_body = (bbw / float(max(1, bbh))) < 0.34
 
     for lbl, _, x, y, bw, bh, area, cx, cy in comps:
         if lbl == p_lbl:
@@ -268,17 +275,41 @@ def segment_arabic_cell(
             continue
 
         rel_area = float(area) / float(max(1, b_area))
-        # Kaf (ك) small inner hamza-like mark: tall and relatively large inside the curve
-        is_kaf_mark = (
-            rel_area >= 0.14
-            and bh >= 0.30 * bbh
-            and bh >= 1.15 * bw
-            and (by0 - 0.15 * bbh) <= cy <= by1
+        # Ignore Hamza floating directly above a narrow vertical Alif stem (أ)
+        is_alef_hamza = (
+            is_alef_body
+            and cy < (by0 + 0.10 * bbh)
+            and abs(cx - b_cx) <= max(6.0, 1.5 * bbw)
+        )
+        if is_alef_hamza:
+            continue
+
+        # Kaf (ك) inner hamza mark inside the upper/mid L-bowl of a tall body
+        inside_kaf_box = (
+            (bx0 - 0.05 * bbw) <= cx <= (bx1 - 0.15 * bbw)
+            and (by0 + 0.05 * bbh) <= cy <= (by0 + 0.78 * bbh)
+        )
+        is_kaf_mark = bbh >= 0.85 * bbw and (
+            (
+                rel_area >= 0.14
+                and bh >= 0.30 * bbh
+                and bh >= 1.15 * bw
+                and (by0 - 0.15 * bbh) <= cy <= by1
+            )
+            or (
+                inside_kaf_box
+                and rel_area >= 0.09
+                and bh >= 0.22 * bbh
+                and bw >= 4
+                and bh >= 4
+            )
         )
         # Large broken body stroke (e.g., due to heavy threshold or thin serif)
         is_body_piece = rel_area >= 0.38
 
         if is_kaf_mark or is_body_piece:
+            if is_kaf_mark:
+                has_kaf_mark = True
             body_labels.append(lbl)
             bx0 = min(bx0, x)
             by0 = min(by0, y)
@@ -326,6 +357,12 @@ def segment_arabic_cell(
         dot_pos = "mixed"
 
     tight_body = body_mask[by0:by1, bx0:bx1]
+    tbh, tbw = tight_body.shape[:2]
+    bot_right_half_ink = (
+        float((tight_body[int(0.60 * tbh):, tbw // 2:] > 0).mean())
+        if tbh >= 3 and tbw >= 3
+        else 0.0
+    )
     features = _compute_features(tight_body)
     body_patch = _normalize_mask(tight_body, patch_size=patch_size)
     return ArabicSegmentation(
@@ -338,6 +375,8 @@ def segment_arabic_cell(
         raw_dot_components=raw_dot_count,
         features=features,
         has_letter=True,
+        has_kaf_mark=has_kaf_mark,
+        bot_right_half_ink=bot_right_half_ink,
     )
 
 
@@ -418,8 +457,14 @@ class ArabicTemplateBank:
         }
 
 
-def _adjust_body_scores(raw_body: dict[str, float], features: LetterFeatures) -> dict[str, float]:
-    """Apply lightweight classical geometry cues (holes, aspect ratio) to Arabic body groups."""
+def _adjust_body_scores(
+    raw_body: dict[str, float],
+    features: LetterFeatures,
+    has_kaf_mark: bool = False,
+    bot_right_half_ink: float = 0.0,
+    has_dots: bool = False,
+) -> dict[str, float]:
+    """Apply lightweight classical geometry cues (holes, aspect ratio, Kaf mark, Dal/Ra, Fa/Qaf/Waw)."""
     adj = dict(raw_body)
     ar = features.aspect_ratio
 
@@ -441,7 +486,30 @@ def _adjust_body_scores(raw_body: dict[str, float], features: LetterFeatures) ->
             if features.num_holes >= 1 and 0 in exp_holes:
                 adj[g] -= 0.06
             elif features.num_holes == 0 and 0 not in exp_holes:
-                adj[g] -= 0.045
+                adj[g] -= 0.030
+
+    # Kaf inner hamza mark cleanly separates ك from ل / ر when no external dots exist
+    if has_kaf_mark and not has_dots:
+        adj["KAF"] += 0.14
+        adj["LAM"] -= 0.08
+        adj["RA"] -= 0.08
+
+    # Dal (د) vs Ra (ر): Dal sits heavy in the bottom-right bend; Ra curves left
+    if features.num_holes == 0 and 0.58 <= ar <= 1.05:
+        if bot_right_half_ink >= 0.56:
+            adj["DAL"] += 0.045
+            adj["RA"] -= 0.040
+        elif bot_right_half_ink <= 0.44:
+            adj["RA"] += 0.035
+            adj["DAL"] -= 0.035
+
+    # Fa (ف) vs Qaf (ق) vs Waw (و) aspect ratio separation
+    if ar >= 1.32:
+        adj["FA"] += 0.045
+        adj["QAF"] -= 0.045
+        adj["WAW"] -= 0.055
+    elif 0.0 < ar <= 0.88:
+        adj["FA"] -= 0.050
 
     return adj
 
@@ -504,7 +572,17 @@ def classify_arabic_cell_detailed(
         )
 
     raw_body = bank.match_body_ncc(seg.body_patch)
-    body_scores = _adjust_body_scores(raw_body, seg.features) if use_secondary_features else raw_body
+    body_scores = (
+        _adjust_body_scores(
+            raw_body,
+            seg.features,
+            has_kaf_mark=seg.has_kaf_mark,
+            bot_right_half_ink=seg.bot_right_half_ink,
+            has_dots=(seg.dots_above + seg.dots_below) > 0,
+        )
+        if use_secondary_features
+        else raw_body
+    )
 
     raw_letter_scores: dict[str, float] = {}
     final_letter_scores: dict[str, float] = {}
