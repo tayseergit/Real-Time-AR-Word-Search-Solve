@@ -146,4 +146,21 @@
   cell size sweep for dots, and honest dot-loss error reporting under blur and
   low resolution.
 
+## B2
+
+- AI assistance: implemented optional bonus task B2 (Free-Path / Wasla-style
+  words) on branch `b2-free-path-wasla` branched from `t6-from-scratch`:
+  `ar_wordsearch/free_path.py` (prefix `WordTrie`, Trie-pruned 8-neighbor DFS
+  backtracking with zero cell reuse and palindrome deduplication, multiple path
+  collection, low-confidence tolerant fallback, 4-rotation orientation solver,
+  and printable Wasla sheet generator), polyline + directional arrow + start/end
+  (`1`..`N`) overlay rendering in `ar_overlay.py` and `search.py`,
+  `search_mode="wasla"` support in `tracking.py`, `--mode wasla` and `n` key
+  alternative-path cycling in `__main__.py`, `data/wasla/` sample puzzles
+  (10x10 multi-path and 16x16 with 10 bending words), `ar_wordsearch/eval_b2.py`,
+  and `tests/test_b2.py`.
+- Accepted: zero ML/DL/external OCR; verified 16x16 + 10-word search fits well
+  within a single 30 FPS frame budget and full T1-T5 AR Polyline tracking runs
+  above 15 FPS at 1280x720.
+
 

@@ -219,6 +219,101 @@ class TestT4TrackingAndRobustness(unittest.TestCase):
         self.assertIsNotNone(res.t3_result)
         self.assertEqual(res.t3_result.found_count, 8)
 
+    def test_track_refinement_recovers_words_when_hand_steadies(self):
+        # Start with 3 interior cells of CAMERA obscured so the tracker enters TRACK
+        # at 12x12 with only 7/8 present words found, then feed clean steady frames.
+        sharp_frame = _warp_onto_canvas(self.ex2, (1280, 720))
+        _, b0, s0 = preprocess(sharp_frame)
+        g0 = detect_grid_robust(sharp_frame, b0, s0)
+        self.assertIsNotNone(g0)
+        sol_ref = solve_grid_with_orientation(g0, self.words, self.bank, use_secondary_features=True)
+        cam_cells = sol_ref.unrotated_outcomes["CAMERA"].matches[0].cells
+
+        soft_frame = sharp_frame.copy()
+        for (rr, cc) in cam_cells[:3]:
+            ix, iy = g0.cells[rr][cc].image_center
+            x0, y0 = max(0, int(ix) - 14), max(0, int(iy) - 14)
+            x1, y1 = min(1280, int(ix) + 14), min(720, int(iy) + 14)
+            cv2.rectangle(soft_frame, (x0, y0), (x1, y1), (245, 245, 245), -1)
+
+        tracker = GridTracker(
+            self.words,
+            bank=self.bank,
+            config=TrackerConfig(
+                lock_frames=2,
+                vote_frames=2,
+                track_refine_interval=6,
+                track_refine_max_votes=6,
+                track_refine_max_shift=5.0,
+                track_refine_min_sharpness_gain=1.0,
+            ),
+        )
+        _, b_soft, s_soft = preprocess(soft_frame)
+        res = None
+        for _ in range(5):
+            res = tracker.update(soft_frame, b_soft, s_soft)
+        self.assertEqual(res.state, TrackerState.TRACK)
+        self.assertEqual((res.rows, res.cols), (12, 12))
+        initial_found = res.t3_result.found_count
+        self.assertLess(initial_found, 8)
+
+        # Moving frames (shift > 5px) must NOT trigger refinement
+        _, b_sharp, s_sharp = preprocess(sharp_frame)
+        for step in range(1, 8):
+            moved = _warp_onto_canvas(self.ex2, (1280, 720), tx=float(step * 8))
+            _, bm, sm = preprocess(moved)
+            res = tracker.update(moved, bm, sm)
+        self.assertEqual(tracker.refine_runs, 0)
+
+        # Occluded frames (> 8% occluded) must NOT trigger refinement
+        c = res.corners
+        x_min, y_min = int(c[:, 0].min()), int(c[:, 1].min())
+        x_max, y_max = int(c[:, 0].max()), int(c[:, 1].max())
+        occ_frame = sharp_frame.copy()
+        cv2.rectangle(occ_frame, ((x_min + x_max) // 2, (y_min + y_max) // 2), (x_max, y_max), (120, 140, 185), -1)
+        _, b_occ, s_occ = preprocess(occ_frame)
+        tracker_occ = GridTracker(
+            self.words,
+            bank=self.bank,
+            config=TrackerConfig(
+                lock_frames=2,
+                vote_frames=2,
+                cell_check_interval=1,
+                track_refine_interval=4,
+                track_refine_min_sharpness_gain=1.0,
+            ),
+        )
+        for _ in range(5):
+            tracker_occ.update(soft_frame, b_soft, s_soft)
+        for _ in range(6):
+            tracker_occ.update(occ_frame, b_occ, s_occ)
+        self.assertEqual(tracker_occ.refine_runs, 0)
+
+        # Steady sharp frames recover all 8/8 words automatically in TRACK without resetting
+        tracker_ok = GridTracker(
+            self.words,
+            bank=self.bank,
+            config=TrackerConfig(
+                lock_frames=2,
+                vote_frames=2,
+                track_refine_interval=6,
+                track_refine_max_votes=6,
+                track_refine_max_shift=5.0,
+                track_refine_min_sharpness_gain=1.0,
+            ),
+        )
+        for _ in range(5):
+            res = tracker_ok.update(soft_frame, b_soft, s_soft)
+        self.assertEqual(res.state, TrackerState.TRACK)
+        self.assertLess(res.t3_result.found_count, 8)
+        for _ in range(30):
+            res = tracker_ok.update(sharp_frame, b_sharp, s_sharp)
+            self.assertEqual(res.state, TrackerState.TRACK)
+        self.assertGreaterEqual(tracker_ok.refine_runs, 1)
+        self.assertLessEqual(tracker_ok.full_detection_rate, 0.20)
+        self.assertEqual(res.t3_result.found_count, 8)
+        self.assertEqual(res.t3_result.outcomes["ROBOT"].status, "not_found")
+
 
 if __name__ == "__main__":
     unittest.main()

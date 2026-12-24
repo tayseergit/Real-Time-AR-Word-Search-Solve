@@ -7,6 +7,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .grid import _count_grid_lines, _trim_outer_border
+
 ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 DEFAULT_FONTS: tuple[tuple[str, int], ...] = (
@@ -62,6 +64,8 @@ class GridReadResult:
     cells: list[list[CellPrediction]]
     letters: list[str]
     mean_confidence: float
+    row_bounds: Optional[tuple[int, ...]] = None
+    col_bounds: Optional[tuple[int, ...]] = None
 
 
 EMPTY_FEATURES = LetterFeatures(
@@ -201,7 +205,7 @@ def extract_letter_patch(
         cropped = cell_bin
 
     ch, cw = cropped.shape[:2]
-    binary = np.where(cropped > 0, np.uint8(255), np.uint8(0))
+    _, binary = cv2.threshold(cropped, 0, 255, cv2.THRESH_BINARY)
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
         binary, connectivity=8
     )
@@ -336,6 +340,21 @@ class TemplateBank:
             for letter, (s, e) in self._letter_slices.items()
         }
 
+    def match_patches_batch(self, patches: list[np.ndarray]) -> list[dict[str, float]]:
+        """Compute exact TM_CCOEFF_NORMED scores for many patches in one BLAS matmul."""
+        if not patches:
+            return []
+        mat = np.stack([p.astype(np.float32).ravel() for p in patches], axis=0)
+        norm_mat = _zero_mean_unit_norm(mat)
+        scores_all = norm_mat @ self._flat_matrix.T
+        n = len(patches)
+        results: list[dict[str, float]] = [{} for _ in range(n)]
+        for letter, (s, e) in self._letter_slices.items():
+            col_max = scores_all[:, s:e].max(axis=1)
+            for i in range(n):
+                results[i][letter] = float(col_max[i])
+        return results
+
     def match_patch_cv2(self, patch: np.ndarray) -> dict[str, float]:
         """Reference OpenCV cv2.matchTemplate implementation (for unit-test verification)."""
         scores: dict[str, float] = {}
@@ -372,14 +391,14 @@ def apply_secondary_features(
             elif features.num_holes >= 1 and ch == "B":
                 adjusted[ch] -= 0.06
 
-    # 2. Aspect ratio (narrow sans-serif I vs wide letters; preserve serifed I)
+    # 2. Aspect ratio (symmetric I vs narrow asymmetric J vs wide letters)
     ar = features.aspect_ratio
     if ar > 0.0:
-        if ar < 0.36:
+        if ar < 0.36 and features.lr_symmetry >= 0.55:
             adjusted["I"] += 0.14
             for wide_ch in ("L", "T", "J", "H", "M", "W", "O", "D", "Q"):
                 adjusted[wide_ch] -= 0.08
-        elif ar < 0.44:
+        elif ar < 0.44 and features.lr_symmetry >= 0.55:
             adjusted["I"] += 0.05
         elif ar > 0.72:
             adjusted["I"] -= 0.14
@@ -388,14 +407,32 @@ def apply_secondary_features(
             adjusted["M"] -= 0.07
             adjusted["W"] -= 0.07
 
+        if (
+            features.num_holes == 0
+            and ar < 0.52
+            and features.lr_symmetry <= 0.30
+            and features.mid_right_ink >= 0.45
+            and features.bottom_top_width_ratio >= 1.50
+        ):
+            adjusted["J"] = max(adjusted["J"] + 0.10, min(0.82, adjusted["I"] + 0.08))
+            adjusted["I"] -= 0.08
+            adjusted["K"] -= 0.05
+
+        if features.num_holes == 0:
+            if ar >= 1.02 and features.lr_symmetry >= 0.68:
+                adjusted["W"] += 0.05
+                adjusted["N"] -= 0.05
+            elif ar <= 0.90 and features.left_corners_ink >= 0.70 and features.lr_symmetry <= 0.66:
+                adjusted["W"] -= 0.05
+
     # 3. O vs D vs Q (using left-right symmetry + sharp left corners + Q bottom-right tail)
     if features.num_holes >= 1:
-        if features.lr_symmetry >= 0.76 and features.left_corners_ink <= 0.32:
-            adjusted["O"] += 0.045
-            adjusted["D"] -= 0.045
-        elif features.left_corners_ink >= 0.48 and features.lr_symmetry <= 0.78:
-            adjusted["D"] += 0.045
-            adjusted["O"] -= 0.040
+        if features.left_corners_ink <= 0.30 and features.lr_symmetry >= 0.65:
+            adjusted["O"] += 0.055
+            adjusted["D"] -= 0.055
+        elif features.left_corners_ink >= 0.55 and features.lr_symmetry <= 0.78:
+            adjusted["D"] += 0.055
+            adjusted["O"] -= 0.050
 
         if features.bottom_right_ink >= 0.56 and features.lr_symmetry < 0.84:
             adjusted["Q"] += 0.035
@@ -432,14 +469,27 @@ def apply_secondary_features(
         adjusted["L"] += 0.050
         adjusted["I"] -= 0.060
 
-    # 8. C vs G (G has ink in middle-right crossbar)
+    # 8. C vs G vs Z, plus K vs J
     if features.num_holes == 0:
         if features.mid_right_ink >= 0.36:
             adjusted["G"] += 0.040
             adjusted["C"] -= 0.040
         elif features.mid_right_ink <= 0.16:
-            adjusted["C"] += 0.035
-            adjusted["G"] -= 0.040
+            if features.left_corners_ink <= 0.32:
+                adjusted["C"] += 0.040
+                adjusted["G"] -= 0.040
+                adjusted["Z"] -= 0.040
+            elif features.left_corners_ink >= 0.55 and 0.38 <= features.lr_symmetry <= 0.68:
+                adjusted["Z"] += 0.040
+                adjusted["C"] -= 0.045
+
+        if (
+            features.left_corners_ink >= 0.65
+            and features.mid_right_ink <= 0.35
+            and features.lr_symmetry <= 0.48
+        ):
+            adjusted["K"] += 0.035
+            adjusted["J"] -= 0.055
 
     return adjusted
 
@@ -504,6 +554,52 @@ def classify_cell(
     )
 
 
+def find_adaptive_boundaries(profile: np.ndarray, n: int) -> np.ndarray:
+    """Snap n+1 cell boundaries to white valleys between letters (skips lined grids)."""
+    L = len(profile)
+    uniform = np.round(np.linspace(0, L, n + 1)).astype(int)
+    if _count_grid_lines(profile) is not None or float(profile.max()) < 0.06:
+        return uniform
+    start, end = _trim_outer_border(profile)
+    seg = profile[start:end]
+    if len(seg) < n * 6:
+        return uniform
+    ink_idx = np.where(seg > max(0.025, 0.12 * float(seg.max())))[0]
+    if len(ink_idx) < n * 2:
+        return uniform
+    first_ink = start + int(ink_idx[0])
+    last_ink = start + int(ink_idx[-1]) + 1
+    content_span = last_ink - first_ink
+    if content_span < 0.55 * L:
+        return uniform
+    half_pad = int(round(0.22 * content_span / max(1.0, n - 0.35)))
+    lo_edge = max(start, first_ink - half_pad)
+    hi_edge = min(end, last_ink + half_pad)
+    smooth = cv2.GaussianBlur(profile.astype(np.float32).reshape(-1, 1), (1, 5), 1.0).ravel()
+    step = (hi_edge - lo_edge) / float(n)
+    win = max(3, int(round(0.36 * step)))
+    min_cell = max(4, int(round(0.55 * step)))
+    bounds = [lo_edge]
+    for i in range(1, n):
+        expected = lo_edge + i * step
+        lo = max(bounds[-1] + min_cell, int(round(expected - win)))
+        hi = min(hi_edge - min_cell * (n - i), int(round(expected + win)))
+        if lo >= hi:
+            bounds.append(int(round(expected)))
+            continue
+        window = smooth[lo:hi + 1]
+        valley_idxs = np.where(window <= float(window.min()) + 0.015)[0] + lo
+        pos = int(round(float(np.median(valley_idxs))))
+        if abs(pos - expected) > win:
+            pos = int(valley_idxs[int(np.argmin(np.abs(valley_idxs - expected)))])
+        bounds.append(pos)
+    bounds.append(hi_edge)
+    snapped = np.array(bounds, dtype=int)
+    if float(smooth[snapped[1:-1]].mean()) > float(smooth[uniform[1:-1]].mean()) + 0.005:
+        return uniform
+    return snapped
+
+
 def read_grid(
     warped_binary: np.ndarray,
     rows: int,
@@ -512,32 +608,86 @@ def read_grid(
     use_secondary_features: bool = True,
 ) -> GridReadResult:
     """Read all (rows x cols) cells from a warped binary grid image."""
-    h, w = warped_binary.shape[:2]
-    cell_h = h / float(rows)
-    cell_w = w / float(cols)
+    rb = find_adaptive_boundaries((warped_binary > 0).mean(axis=1), rows)
+    cb = find_adaptive_boundaries((warped_binary > 0).mean(axis=0), cols)
 
-    cells: list[list[CellPrediction]] = []
-    letters: list[str] = []
-    confidences: list[float] = []
+    extracted: list[tuple[int, int, np.ndarray, LetterFeatures, bool]] = []
+    valid_patches: list[np.ndarray] = []
+    valid_indices: list[int] = []
 
     for r in range(rows):
-        y0 = int(round(r * cell_h))
-        y1 = int(round((r + 1) * cell_h))
-        row_preds: list[CellPrediction] = []
-        row_chars: list[str] = []
+        y0, y1 = int(rb[r]), int(rb[r + 1])
         for c in range(cols):
-            x0 = int(round(c * cell_w))
-            x1 = int(round((c + 1) * cell_w))
-            crop = warped_binary[y0:y1, x0:x1]
-            pred = classify_cell(
-                crop, r, c, bank, use_secondary_features=use_secondary_features
+            x0, x1 = int(cb[c]), int(cb[c + 1])
+            patch, features, has_letter = extract_letter_patch(
+                warped_binary[y0:y1, x0:x1], patch_size=bank.patch_size
             )
-            row_preds.append(pred)
-            row_chars.append(pred.letter)
-            confidences.append(pred.confidence)
-        cells.append(row_preds)
-        letters.append("".join(row_chars))
+            idx = len(extracted)
+            extracted.append((r, c, patch, features, has_letter))
+            if has_letter:
+                valid_indices.append(idx)
+                valid_patches.append(patch)
 
+    batch_scores = bank.match_patches_batch(valid_patches)
+    score_by_idx = dict(zip(valid_indices, batch_scores))
+    fallback = (("?", 0.0), ("?", 0.0), ("?", 0.0))
+
+    cells: list[list[CellPrediction]] = [[] for _ in range(rows)]
+    row_chars: list[list[str]] = [[] for _ in range(rows)]
+    confidences: list[float] = []
+
+    for idx, (r, c, _patch, features, has_letter) in enumerate(extracted):
+        if not has_letter:
+            pred = CellPrediction(
+                row=r,
+                col=c,
+                letter="?",
+                confidence=0.0,
+                margin=0.0,
+                candidates=fallback,
+                raw_candidates=fallback,
+                features=features,
+            )
+        else:
+            raw_scores = score_by_idx[idx]
+            raw_sorted = sorted(raw_scores.items(), key=lambda kv: kv[1], reverse=True)
+            raw_top3 = tuple((ch, float(sc)) for ch, sc in raw_sorted[:3])
+
+            if use_secondary_features:
+                final_scores = apply_secondary_features(raw_scores, features)
+                final_sorted = sorted(final_scores.items(), key=lambda kv: kv[1], reverse=True)
+                raw_margin = (
+                    float(final_sorted[0][1] - final_sorted[1][1])
+                    if len(final_sorted) > 1
+                    else 0.0
+                )
+                final_top3 = tuple(
+                    (ch, float(min(1.0, max(-1.0, sc)))) for ch, sc in final_sorted[:3]
+                )
+            else:
+                final_top3 = raw_top3
+                raw_margin = (
+                    float(final_top3[0][1] - final_top3[1][1])
+                    if len(final_top3) > 1
+                    else 0.0
+                )
+
+            top1_letter, top1_score = final_top3[0]
+            pred = CellPrediction(
+                row=r,
+                col=c,
+                letter=top1_letter,
+                confidence=float(top1_score),
+                margin=raw_margin,
+                candidates=final_top3,
+                raw_candidates=raw_top3,
+                features=features,
+            )
+        cells[r].append(pred)
+        row_chars[r].append(pred.letter)
+        confidences.append(pred.confidence)
+
+    letters = ["".join(rc) for rc in row_chars]
     mean_conf = float(np.mean(confidences)) if confidences else 0.0
     return GridReadResult(
         rows=rows,
@@ -545,4 +695,6 @@ def read_grid(
         cells=cells,
         letters=letters,
         mean_confidence=mean_conf,
+        row_bounds=tuple(int(v) for v in rb),
+        col_bounds=tuple(int(v) for v in cb),
     )
