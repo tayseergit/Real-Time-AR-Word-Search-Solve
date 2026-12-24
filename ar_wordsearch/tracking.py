@@ -68,6 +68,11 @@ class TrackerConfig:
     lost_hold_frames: int = 1
     use_illumination_norm: bool = True
     search_mode: str = "classic"
+    track_refine_interval: int = 12
+    track_refine_max_votes: int = 6
+    track_refine_max_shift: float = 5.0
+    track_refine_min_sharpness_gain: float = 1.05
+    track_refine_max_occlusion: float = 0.08
 
 
 @dataclass
@@ -196,6 +201,46 @@ def compute_cell_similarity(
     shift_pad = 3
 
     occluded = np.zeros((rows, cols), dtype=bool)
+    # Fast vectorized aligned ZNCC pass when grid divides evenly (e.g., rows*20 x cols*20)
+    if h % rows == 0 and w % cols == 0 and h // rows >= 6 and w // cols >= 6:
+        ch_i = h // rows
+        cw_i = w // cols
+        ref_cells = ref_warped_norm.reshape(rows, ch_i, cols, cw_i).transpose(0, 2, 1, 3).astype(np.float32)
+        cur_cells = curr_warped_norm.reshape(rows, ch_i, cols, cw_i).transpose(0, 2, 1, 3).astype(np.float32)
+        ref_mean = ref_cells.mean(axis=(2, 3), keepdims=True)
+        cur_mean = cur_cells.mean(axis=(2, 3), keepdims=True)
+        ref_c = ref_cells - ref_mean
+        cur_c = cur_cells - cur_mean
+        ref_std = np.sqrt(np.mean(ref_c * ref_c, axis=(2, 3)))
+        cur_std = np.sqrt(np.mean(cur_c * cur_c, axis=(2, 3)))
+
+        both_blank = (ref_std < 8.0) & (cur_std < 8.0)
+        one_blank = (ref_std < 8.0) ^ (cur_std < 8.0)
+        occluded[one_blank] = True
+
+        cov = np.mean(ref_c * cur_c, axis=(2, 3))
+        denom = np.maximum(ref_std * cur_std, 1e-6)
+        aligned_ncc = cov / denom
+
+        # Only run shift-tolerant matchTemplate on cells that failed aligned NCC
+        need_shift = (~both_blank) & (~one_blank) & (aligned_ncc < occluded_thresh)
+        for r, c in np.argwhere(need_shift):
+            a = ref_warped_norm[r * ch_i:(r + 1) * ch_i, c * cw_i:(c + 1) * cw_i]
+            b = curr_warped_norm[r * ch_i:(r + 1) * ch_i, c * cw_i:(c + 1) * cw_i]
+            if a.shape[0] > 2 * shift_pad + 4 and a.shape[1] > 2 * shift_pad + 4:
+                ref_inner = a[shift_pad:-shift_pad, shift_pad:-shift_pad]
+                if float(ref_inner.std()) >= 6.0:
+                    ncc = float(cv2.matchTemplate(b, ref_inner, cv2.TM_CCOEFF_NORMED).max())
+                else:
+                    ncc = float(aligned_ncc[r, c])
+            else:
+                ncc = float(aligned_ncc[r, c])
+            if ncc < occluded_thresh:
+                occluded[r, c] = True
+
+        mismatch_ratio = float(occluded.mean()) if occluded.size else 0.0
+        return occluded, mismatch_ratio
+
     for r in range(rows):
         y0 = int(round(r * cell_h))
         y1 = max(y0 + 6, int(round((r + 1) * cell_h)))
@@ -233,31 +278,39 @@ class TemporalVoter:
         self.rows = rows
         self.cols = cols
         self.count = 0
+        self.total_weight = 0.0
         self._scores: list[list[dict[str, float]]] = [
             [{} for _ in range(cols)] for _ in range(rows)
         ]
         self._best_sample: list[list[Optional[CellPrediction]]] = [
             [None for _ in range(cols)] for _ in range(rows)
         ]
+        self._row_bounds: Optional[tuple[int, ...]] = None
+        self._col_bounds: Optional[tuple[int, ...]] = None
 
-    def add(self, grid_read: GridReadResult) -> None:
+    def add(self, grid_read: GridReadResult, weight: float = 1.0) -> None:
         if (grid_read.rows, grid_read.cols) != (self.rows, self.cols):
             raise ValueError(
                 f"Voter dimension mismatch: {(grid_read.rows, grid_read.cols)} != {(self.rows, self.cols)}"
             )
+        w = max(0.1, float(weight))
         self.count += 1
+        self.total_weight += w
+        if grid_read.row_bounds is not None and grid_read.col_bounds is not None:
+            self._row_bounds = grid_read.row_bounds
+            self._col_bounds = grid_read.col_bounds
         for r in range(self.rows):
             for c in range(self.cols):
                 pred = grid_read.cells[r][c]
                 bucket = self._scores[r][c]
                 for ch, sc in pred.candidates:
-                    bucket[ch] = bucket.get(ch, 0.0) + max(0.0, float(sc))
+                    bucket[ch] = bucket.get(ch, 0.0) + max(0.0, float(sc)) * w
                 prev = self._best_sample[r][c]
                 if prev is None or pred.confidence > prev.confidence:
                     self._best_sample[r][c] = pred
 
     def result(self) -> GridReadResult:
-        denom = float(max(1, self.count))
+        denom = float(max(1e-6, self.total_weight))
         cells: list[list[CellPrediction]] = []
         letters: list[str] = []
         confs: list[float] = []
@@ -299,6 +352,8 @@ class TemporalVoter:
             cells=cells,
             letters=letters,
             mean_confidence=float(np.mean(confs)) if confs else 0.0,
+            row_bounds=self._row_bounds,
+            col_bounds=self._col_bounds,
         )
 
 
@@ -320,6 +375,7 @@ class GridTracker:
         self.total_frames = 0
         self.full_detect_frames = 0
         self.search_runs = 0
+        self.refine_runs = 0
 
         self._reset_internal()
 
@@ -353,6 +409,9 @@ class GridTracker:
         self._last_searched_letters: Optional[tuple[str, ...]] = None
         self._occluded_cells: Optional[np.ndarray] = None
         self._occlusion_ratio = 0.0
+        self._best_read_sharpness = 0.0
+        self._refine_votes = 0
+        self._last_refine_frame = 0
 
     def reset(self) -> None:
         """Reset state machine back to SEARCH (e.g., manual 'r' key)."""
@@ -564,6 +623,7 @@ class GridTracker:
         sharpness = measure_sharpness(warped_gray)
         if sharpness < self.config.blur_thresh:
             return sharpness, True, False
+        self._best_read_sharpness = max(self._best_read_sharpness, sharpness)
 
         search_ran = False
         need_orientation = (
@@ -674,6 +734,158 @@ class GridTracker:
                 self._lost_counter = 0
 
         return sharpness, False, search_ran
+
+    def _run_track_refine(
+        self,
+        frame_full: np.ndarray,
+        H_c2r: np.ndarray,
+        H_r2c: np.ndarray,
+        corners: np.ndarray,
+    ) -> tuple[float, bool]:
+        """Opportunistically add a sharper steady-frame OCR vote while in TRACK.
+
+        Only runs when some words are still missing, the grid is steady and
+        unoccluded, and either sharpness improved or confidence is still soft.
+        Returns (sharpness, search_ran).
+        """
+        if self._t3_result is None or self._voter is None:
+            return 0.0, False
+
+        # Respect track_refine_interval even if this frame fails sharpness or worthiness
+        self._last_refine_frame = self._track_frame_idx
+
+        w_w, w_h = self._warped_size()
+        warped_bgr = cv2.warpPerspective(
+            frame_full, H_c2r, (w_w, w_h), flags=cv2.INTER_LINEAR
+        )
+        warped_gray = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2GRAY)
+        sharpness = measure_sharpness(warped_gray)
+        if sharpness < self.config.blur_thresh:
+            return sharpness, False
+
+        worthy = (
+            sharpness >= self._best_read_sharpness * self.config.track_refine_min_sharpness_gain
+            or self._t3_result.grid_read.mean_confidence < 0.85
+            or self._t3_result.found_count == 0
+        )
+        if not worthy:
+            return sharpness, False
+
+        warped_gray, warped_bin = binarize_warped(
+            warped_bgr, use_illumination_norm=self.config.use_illumination_norm
+        )
+        self._refine_votes += 1
+        self.refine_runs += 1
+
+        if sharpness > self._best_read_sharpness and self._ref_grid is not None:
+            self._ref_grid.warped = warped_bgr
+            self._ref_grid.warped_binary = warped_bin
+            self._ref_warped_norm = cv2.resize(
+                warped_gray, (self._cols * 20, self._rows * 20), interpolation=cv2.INTER_AREA
+            )
+
+        # Case A: nothing was found yet -> retry 4-rotation orientation solver
+        if self._t3_result.found_count == 0:
+            cells = build_cell_map(self._rows, self._cols, self._cell_size, H_r2c)
+            temp_grid = GridDetectionResult(
+                corners=corners,
+                homography=H_c2r,
+                inverse_homography=H_r2c,
+                warped=warped_bgr,
+                warped_binary=warped_bin,
+                rows=self._rows,
+                cols=self._cols,
+                cell_size=self._cell_size,
+                cells=cells,
+                score=self._ref_grid.score if self._ref_grid else 1.0,
+            )
+            if self.config.search_mode == "wasla":
+                from .free_path import solve_grid_free_path_with_orientation
+
+                sol = solve_grid_free_path_with_orientation(
+                    temp_grid, self.words, self.bank, use_secondary_features=True
+                )
+            else:
+                sol = solve_grid_with_orientation(
+                    temp_grid, self.words, self.bank, use_secondary_features=True
+                )
+            self.search_runs += 1
+            if (
+                sol.found_count > 0
+                or sol.grid_read.mean_confidence > self._t3_result.grid_read.mean_confidence
+            ):
+                self._chosen_rotation = sol.rotation_deg
+                self._voter = TemporalVoter(sol.rows, sol.cols)
+                self._voter.add(sol.grid_read)
+                self._t3_result = sol
+                self._last_searched_letters = tuple(sol.grid_read.letters)
+            self._best_read_sharpness = max(self._best_read_sharpness, sharpness)
+            return sharpness, True
+
+        # Case B: partial words found -> add sharpness-weighted vote at current rotation
+        rot_code = dict(ROTATION_CODES)[self._chosen_rotation]
+        if rot_code is None:
+            rot_bin = warped_bin
+            r_rows, r_cols = self._rows, self._cols
+        else:
+            rot_bin = cv2.rotate(warped_bin, rot_code)
+            if self._chosen_rotation in (90, 270):
+                r_rows, r_cols = self._cols, self._rows
+            else:
+                r_rows, r_cols = self._rows, self._cols
+
+        grid_read = read_grid(
+            rot_bin, r_rows, r_cols, self.bank, use_secondary_features=True
+        )
+        weight = min(3.0, max(1.0, sharpness / max(1.0, self._best_read_sharpness)))
+        self._voter.add(grid_read, weight=weight)
+        self._best_read_sharpness = max(self._best_read_sharpness, sharpness)
+
+        voted_read = self._voter.result()
+        voted_letters = tuple(voted_read.letters)
+        if voted_letters == self._last_searched_letters:
+            self._t3_result.grid_read = voted_read
+            return sharpness, False
+
+        if self.config.search_mode == "wasla":
+            from .free_path import search_words_free_path
+
+            outcomes = search_words_free_path(voted_read, self.words, allow_tolerant=True)
+        else:
+            outcomes = search_words(voted_read, self.words, allow_tolerant=True)
+        self.search_runs += 1
+        self._last_searched_letters = voted_letters
+
+        exact_count = sum(1 for o in outcomes.values() if o.status == "exact")
+        found_count = sum(1 for o in outcomes.values() if o.found)
+        match_scores = [m.avg_score for o in outcomes.values() for m in o.matches]
+        mean_match_score = float(np.mean(match_scores)) if match_scores else 0.0
+        unrotated = _unrotate_outcomes(
+            outcomes, self._rows, self._cols, self._chosen_rotation
+        )
+        prev = self._t3_result
+        improved = (
+            found_count > prev.found_count
+            or (found_count == prev.found_count and exact_count > prev.exact_count)
+            or (
+                found_count == prev.found_count
+                and exact_count == prev.exact_count
+                and voted_read.mean_confidence >= prev.grid_read.mean_confidence
+            )
+        )
+        if improved:
+            self._t3_result = OrientationSearchResult(
+                rotation_deg=self._chosen_rotation,
+                rows=voted_read.rows,
+                cols=voted_read.cols,
+                grid_read=voted_read,
+                outcomes=outcomes,
+                unrotated_outcomes=unrotated,
+                exact_count=exact_count,
+                found_count=found_count,
+                mean_match_score=mean_match_score,
+            )
+        return sharpness, True
 
     def update(
         self,
@@ -880,26 +1092,32 @@ class GridTracker:
                 self._prev_pts = None
                 self._ref_pts = None
             else:
+                corner_shift = (
+                    float(np.mean(np.linalg.norm(new_corners - self._corners, axis=1)))
+                    if self._corners is not None
+                    else float("inf")
+                )
                 self._corners = new_corners
                 self._H_curr_to_ref = H_c2r
                 self._H_ref_to_curr = H_r2c
                 self._track_frame_idx += 1
                 active_grid = self._build_tracked_grid(new_corners, H_c2r, H_r2c)
 
-                # Periodic lightweight occlusion & paper-replacement check
+                # Periodic lightweight occlusion & paper-replacement check (warp directly to 20px/cell)
                 if (
                     self._ref_warped_norm is not None
                     and self._track_frame_idx % self.config.cell_check_interval == 0
                 ):
-                    w_w, w_h = self._warped_size()
-                    curr_warped_gray = cv2.warpPerspective(
-                        curr_gray, H_c2r, (w_w, w_h), flags=cv2.INTER_LINEAR
+                    scale_20 = 20.0 / float(max(1, self._cell_size))
+                    S_20 = np.array(
+                        [[scale_20, 0.0, 0.0], [0.0, scale_20, 0.0], [0.0, 0.0, 1.0]],
+                        dtype=np.float64,
                     )
-                    sharpness = measure_sharpness(curr_warped_gray)
-                    curr_small = cv2.resize(
-                        curr_warped_gray,
+                    curr_small = cv2.warpPerspective(
+                        curr_gray,
+                        S_20 @ H_c2r,
                         (self._cols * 20, self._rows * 20),
-                        interpolation=cv2.INTER_AREA,
+                        flags=cv2.INTER_LINEAR,
                     )
                     occ_mask, mismatch_ratio = compute_cell_similarity(
                         self._ref_warped_norm,
@@ -911,17 +1129,41 @@ class GridTracker:
                     self._occluded_cells = occ_mask
                     self._occlusion_ratio = mismatch_ratio
 
-                    if (
-                        mismatch_ratio >= self.config.replacement_mismatch_ratio
-                        and sharpness >= self.config.blur_thresh * 0.7
-                    ):
-                        self._replacement_streak += 1
-                        if self._replacement_streak >= self.config.replacement_confirm_checks:
-                            paper_replaced = True
-                            self._reset_internal()
-                            active_grid = None
+                    if mismatch_ratio >= self.config.replacement_mismatch_ratio:
+                        w_w, w_h = self._warped_size()
+                        curr_warped_gray = cv2.warpPerspective(
+                            curr_gray, H_c2r, (w_w, w_h), flags=cv2.INTER_LINEAR
+                        )
+                        sharpness = measure_sharpness(curr_warped_gray)
+                        if sharpness >= self.config.blur_thresh * 0.7:
+                            self._replacement_streak += 1
+                            if self._replacement_streak >= self.config.replacement_confirm_checks:
+                                paper_replaced = True
+                                self._reset_internal()
+                                active_grid = None
                     else:
                         self._replacement_streak = 0
+
+                # Smart background refinement: add sharper steady-frame OCR votes if words are still missing
+                if (
+                    self.state == TrackerState.TRACK
+                    and bool(self.words)
+                    and self._t3_result is not None
+                    and self._t3_result.found_count < len(self.words)
+                    and self._voter is not None
+                    and self._refine_votes < self.config.track_refine_max_votes
+                    and (self._track_frame_idx - self._last_refine_frame) >= self.config.track_refine_interval
+                    and self._occlusion_ratio <= self.config.track_refine_max_occlusion
+                    and corner_shift <= self.config.track_refine_max_shift
+                ):
+                    ref_sharp, ref_searched = self._run_track_refine(
+                        frame_full, H_c2r, H_r2c, new_corners
+                    )
+                    if ref_sharp > 0.0:
+                        sharpness = ref_sharp
+                    if ref_searched:
+                        search_ran = True
+                    active_grid = self._build_tracked_grid(new_corners, H_c2r, H_r2c)
 
                 # Incrementally top-up LK features on unoccluded region while keeping surviving anchors
                 if (
@@ -1026,7 +1268,7 @@ def draw_t4_hud(
     cv2.putText(
         frame,
         info,
-        (10, h - 42),
+        (10, h - 14),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
         (0, 220, 255),

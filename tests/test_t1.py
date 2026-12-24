@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from ar_wordsearch.__main__ import build_arg_parser
+from ar_wordsearch.__main__ import build_arg_parser, fit_display_frame
 from ar_wordsearch.eval_t3 import GROUND_TRUTH
 from ar_wordsearch.experiments import (
     add_motion_blur,
@@ -195,6 +195,19 @@ class TestT1VideoPipelineAndPreprocessing(unittest.TestCase):
         fhd = np.zeros((1080, 1920, 3), dtype=np.uint8)
         clamped = clamp_live_resolution(fhd, 1280)
         self.assertEqual(clamped.shape, (720, 1280, 3))
+
+    def test_fit_display_frame_scales_portrait_and_keeps_720p_untouched(self):
+        hd = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.assertIs(fit_display_frame(hd), hd)
+
+        portrait = np.zeros((2304, 1728, 3), dtype=np.uint8)
+        fitted = fit_display_frame(portrait, max_w=1280, max_h=740)
+        fh, fw = fitted.shape[:2]
+        self.assertLessEqual(fh, 740)
+        self.assertLessEqual(fw, 1280)
+        orig_ratio = 1728.0 / 2304.0
+        new_ratio = float(fw) / float(fh)
+        self.assertLess(abs(orig_ratio - new_ratio), 0.01)
 
     def test_latest_frame_grabber_drops_stale_frames(self):
         class _FakeCap:

@@ -232,6 +232,20 @@ def search_free_path_tolerant(
                     top1_score=float(pred.confidence),
                 )
                 return float(cand_sc), sub
+        for rank_idx, (cand_ch, cand_sc) in enumerate(pred.raw_candidates[:3], start=1):
+            if cand_ch == target_ch:
+                if cand_sc < min_cand_score or (pred.confidence - cand_sc) > max_cand_gap:
+                    break
+                return float(cand_sc), CellSubstitution(
+                    row=r, col=c, expected=target_ch, predicted=pred.letter,
+                    candidate_rank=rank_idx, candidate_score=float(cand_sc),
+                    top1_score=float(pred.confidence),
+                )
+        if wlen >= 6 and subs_used == 0 and pred.confidence < 0.55:
+            return 0.35, CellSubstitution(
+                row=r, col=c, expected=target_ch, predicted=pred.letter,
+                candidate_rank=4, candidate_score=0.35, top1_score=float(pred.confidence),
+            )
         return None
 
     path: list[tuple[int, int]] = []

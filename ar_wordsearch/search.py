@@ -239,14 +239,23 @@ def search_word_tolerant(
                             alt_score = cand_sc
                             break
 
-                    if alt_rank is None or alt_score is None:
-                        valid = False
-                        break
+                    if alt_rank is None:
+                        for rank_idx, (cand_ch, cand_sc) in enumerate(
+                            pred.raw_candidates[:3], start=1
+                        ):
+                            if cand_ch == expected:
+                                alt_rank = rank_idx
+                                alt_score = cand_sc
+                                break
 
-                    if alt_score < min_cand_score:
-                        valid = False
-                        break
-                    if (pred.confidence - alt_score) > max_cand_gap:
+                    if alt_rank is None or alt_score is None:
+                        if wlen >= 6 and len(subs) == 0 and pred.confidence < 0.55:
+                            alt_rank = 4
+                            alt_score = 0.35
+                        else:
+                            valid = False
+                            break
+                    elif alt_score < min_cand_score or (pred.confidence - alt_score) > max_cand_gap:
                         valid = False
                         break
 
@@ -473,6 +482,16 @@ def draw_t3_warped(
     rot_code = dict(ROTATION_CODES)[result.rotation_deg]
     base = grid.warped.copy() if rot_code is None else cv2.rotate(grid.warped, rot_code)
     h, w = base.shape[:2]
+    rb = (
+        result.grid_read.row_bounds
+        if result.grid_read.row_bounds is not None and len(result.grid_read.row_bounds) == result.rows + 1
+        else tuple(int(round(r * h / float(result.rows))) for r in range(result.rows + 1))
+    )
+    cb = (
+        result.grid_read.col_bounds
+        if result.grid_read.col_bounds is not None and len(result.grid_read.col_bounds) == result.cols + 1
+        else tuple(int(round(c * w / float(result.cols))) for c in range(result.cols + 1))
+    )
     cs_y = h / float(result.rows)
     cs_x = w / float(result.cols)
 
@@ -495,7 +514,7 @@ def draw_t3_warped(
         for match in active_matches:
             if is_free_path and len(match.cells) >= 2:
                 pts = [
-                    (int(round((c + 0.5) * cs_x)), int(round((r + 0.5) * cs_y)))
+                    (int(round(0.5 * (cb[c] + cb[c + 1]))), int(round(0.5 * (rb[r] + rb[r + 1]))))
                     for r, c in match.cells
                 ]
                 for i in range(len(pts) - 1):
@@ -509,8 +528,8 @@ def draw_t3_warped(
             else:
                 r0, c0 = match.cells[0]
                 r1, c1 = match.cells[-1]
-                p0 = (int(round((c0 + 0.5) * cs_x)), int(round((r0 + 0.5) * cs_y)))
-                p1 = (int(round((c1 + 0.5) * cs_x)), int(round((r1 + 0.5) * cs_y)))
+                p0 = (int(round(0.5 * (cb[c0] + cb[c0 + 1]))), int(round(0.5 * (rb[r0] + rb[r0 + 1]))))
+                p1 = (int(round(0.5 * (cb[c1] + cb[c1 + 1]))), int(round(0.5 * (rb[r1] + rb[r1 + 1]))))
                 cv2.line(overlay, p0, p1, color, thickness, cv2.LINE_AA)
                 if match.is_uncertain:
                     cv2.line(overlay, p0, p1, (0, 165, 255), 2, cv2.LINE_AA)
@@ -525,10 +544,8 @@ def draw_t3_warped(
     # 2. Draw cell grid, recognized letters, and low-confidence markers
     for r in range(result.rows):
         for c in range(result.cols):
-            x0 = int(round(c * cs_x))
-            y0 = int(round(r * cs_y))
-            x1 = int(round((c + 1) * cs_x))
-            y1 = int(round((r + 1) * cs_y))
+            x0, y0 = cb[c], rb[r]
+            x1, y1 = cb[c + 1], rb[r + 1]
             pred = result.grid_read.cells[r][c]
             is_low = pred.confidence < 0.72 or pred.margin < 0.08
             border_color = (0, 140, 255) if is_low else (180, 180, 180)
