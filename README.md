@@ -181,3 +181,23 @@ python -m ar_wordsearch.eval_t6 --tests-dir "C:\Users\Pro\Desktop\Tests" --outpu
 
 الأجوبة النظرية القصيرة للمناقشة الفردية موجودة في `T6_THEORY.md`.
 
+## المهمة الإضافية B1 (دعم الحروف العربية)
+
+تدعم `B1` ألغاز الحروف العربية المنفصلة (`28` حرفًا) وملفات الكلمات `UTF-8` بقراءة من اليمين إلى اليسار مع البحث في الاتجاهات الثمانية، وتستخدم `Pillow` للرسم فقط (كما سمح الأستاذ) مع تصنيف كلاسيكي من خطوتين (فصل جسم الحرف عن النقاط بـ `Connected Components` ثم مطابقة الجسم بـ `Template Matching` وحسم الحرف من عدد النقاط وموضعها):
+
+```bat
+python -m ar_wordsearch --source data/arabic --words data/arabic/words_ar.txt --lang ar
+```
+
+أو على الكاميرا الحية (يُكتشف `--lang auto` تلقائيًا من ملف الكلمات):
+
+```bat
+python -m ar_wordsearch --source 0 --words data/arabic/words_ar.txt
+```
+
+لتوليد/تقييم بيانات `B1` ومصفوفة الالتباس (`28×28`) وتحليل فقدان النقاط ومخطط الفصل في `results/b1/`:
+
+```bat
+python -m ar_wordsearch.eval_b1 --output results/b1
+```
+
