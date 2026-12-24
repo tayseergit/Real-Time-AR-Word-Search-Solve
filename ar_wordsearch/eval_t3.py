@@ -16,6 +16,7 @@ from .grid import detect_grid
 from .ocr import ALPHABET, TemplateBank, read_grid
 from .preprocess import preprocess
 from .search import load_words, solve_grid_with_orientation
+from .source import IMAGE_EXTENSIONS
 
 GROUND_TRUTH: dict[str, list[str]] = {
     "example_1.png": [
@@ -254,12 +255,92 @@ def run_evaluation(data_dir: Path, words_path: Path, output_dir: Path) -> dict:
     return summary
 
 
+def evaluate_snapshots(snapshots_dir: Path, words_path: Path, output_dir: Path) -> dict:
+    """Evaluate grid detection, orientation, and word search on live camera snapshots."""
+    if not snapshots_dir.is_dir():
+        raise FileNotFoundError(f"Snapshots folder not found: {snapshots_dir}")
+    paths = sorted(
+        p for p in snapshots_dir.iterdir()
+        if p.suffix.lower() in IMAGE_EXTENSIONS and not p.stem.endswith("_binary")
+    )
+    if not paths:
+        raise ValueError(f"No snapshot images found in {snapshots_dir}")
+
+    bank = TemplateBank()
+    words = load_words(words_path)
+    gt_by_dims = {(len(rows), len(rows[0])): rows for rows in GROUND_TRUTH.values()}
+
+    items = []
+    detected_count = 0
+    for path in paths:
+        img = cv2.imread(str(path))
+        if img is None:
+            continue
+        _, binary, scale = preprocess(img)
+        grid = detect_grid(img, binary, scale)
+        if grid is None:
+            items.append({"image": path.name, "detected": False})
+            continue
+        detected_count += 1
+        t0 = time.perf_counter()
+        sol = solve_grid_with_orientation(grid, words, bank, use_secondary_features=True)
+        solve_ms = (time.perf_counter() - t0) * 1000.0
+
+        ocr_acc = None
+        gt = gt_by_dims.get((sol.rows, sol.cols))
+        if gt is not None:
+            total = sol.rows * sol.cols
+            correct = sum(
+                1
+                for r in range(sol.rows)
+                for c in range(sol.cols)
+                if sol.grid_read.cells[r][c].letter == gt[r][c]
+            )
+            ocr_acc = round(correct / float(max(1, total)), 4)
+
+        items.append({
+            "image": path.name,
+            "detected": True,
+            "dims": [grid.rows, grid.cols],
+            "rotation_deg": sol.rotation_deg,
+            "found_count": sol.found_count,
+            "exact_count": sol.exact_count,
+            "total_words": len(words),
+            "mean_confidence": round(sol.grid_read.mean_confidence, 4),
+            "ocr_accuracy_if_known_puzzle": ocr_acc,
+            "solve_ms": round(solve_ms, 2),
+            "statuses": {w: o.status for w, o in sol.outcomes.items()},
+        })
+
+    result = {
+        "snapshots_dir": str(snapshots_dir),
+        "total_images": len(paths),
+        "detected_count": detected_count,
+        "detection_rate": round(detected_count / float(max(1, len(paths))), 4),
+        "items": items,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / "snapshots_eval.json"
+    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ar_wordsearch.eval_t3")
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--words", type=Path, default=Path("data/words.txt"))
+    parser.add_argument("--snapshots", type=Path, default=None,
+                        help="evaluate live camera snapshots folder and write snapshots_eval.json")
     parser.add_argument("--output", type=Path, default=Path("results/t3"))
     args = parser.parse_args()
+
+    if args.snapshots is not None:
+        snap_res = evaluate_snapshots(args.snapshots, args.words, args.output)
+        print(
+            f"Snapshots T3: detected={snap_res['detected_count']}/{snap_res['total_images']} "
+            f"({snap_res['detection_rate']*100:.1f}%) -> {args.output / 'snapshots_eval.json'}"
+        )
+        return
 
     summary = run_evaluation(args.data, args.words, args.output)
     cr = summary["clean_raw"]

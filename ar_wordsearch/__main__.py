@@ -74,6 +74,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="last processing stage to run (default: t5)")
     parser.add_argument("--mirror", action="store_true",
                         help="horizontally flip input frames (for mirrored webcams)")
+    parser.add_argument("--square", action="store_true",
+                        help="crop webcam frames to a centered square instead of full 1280x720")
+    parser.add_argument("--backend", choices=("auto", "dshow", "msmf", "any"), default="auto",
+                        help="camera capture backend on Windows (default: auto -> DirectShow then fallback)")
+    parser.add_argument("--max-width", type=int, default=1280,
+                        help="max live frame dimension in pixels (downscales 1080p/4K phone streams)")
     parser.add_argument("--debug", action="store_true",
                         help="show diagnostic windows, telemetry, and live T1 controls")
     parser.add_argument("--resume-last", action="store_true",
@@ -93,7 +99,7 @@ def main():
             parser.error(f"Cannot load last T1 settings: {error}")
         print(f"Loaded T1 settings from {settings_path}")
 
-    video = VideoSource(args.source)
+    video = VideoSource(args.source, backend=args.backend, max_live_dim=args.max_width)
     profiler = Profiler()
     debug_mode = args.debug
     controls = PreprocessControls(settings) if args.debug else None
@@ -130,6 +136,8 @@ def main():
         overlay_cache = AROverlayCache()
 
     delay = 500 if video.images else 1
+    single_image = len(video.images) == 1
+    needs_redraw = False
     paused = False
     frame = None
     binary = None
@@ -144,24 +152,35 @@ def main():
                     break
                 profiler.tick()
 
-                if args.source.isdigit():
+                if args.source.isdigit() and args.square:
                     frame = center_square(frame)
                 if args.mirror:
                     frame = cv2.flip(frame, 1)
 
-            if frame is not None and (not paused or debug_mode):
+            if frame is not None and (not paused or debug_mode or needs_redraw):
+                needs_redraw = False
                 if controls is not None:
                     settings = controls.read()
 
-                with profiler.stage("preprocess"):
-                    _, binary, scale = preprocess(
-                        frame, width=settings.width,
-                        block_size=settings.block_size, c=settings.c,
-                        filter_name=settings.filter_name,
-                        kernel_size=settings.kernel_size,
-                        bilateral_sigma=settings.bilateral_sigma,
-                        threshold=settings.threshold,
-                    )
+                skip_preprocess = (
+                    args.level == "t5"
+                    and not debug_mode
+                    and tracker is not None
+                    and tracker.state == TrackerState.TRACK
+                )
+                if skip_preprocess:
+                    binary = None
+                    scale = 1.0
+                else:
+                    with profiler.stage("preprocess"):
+                        _, binary, scale = preprocess(
+                            frame, width=settings.width,
+                            block_size=settings.block_size, c=settings.c,
+                            filter_name=settings.filter_name,
+                            kernel_size=settings.kernel_size,
+                            bilateral_sigma=settings.bilateral_sigma,
+                            threshold=settings.threshold,
+                        )
 
                 grid = None
                 t3_result = None
@@ -275,6 +294,9 @@ def main():
                         elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
                             cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result))
 
+                if single_image and frame is not None and not paused:
+                    paused = True
+
             key = cv2.waitKey(30 if paused else delay) & 0xFF
             if key == ord("q"):
                 break
@@ -291,6 +313,7 @@ def main():
                 print("Tracker reset to SEARCH")
             elif key == ord("d") and args.level == "t5":
                 debug_mode = not debug_mode
+                needs_redraw = True
                 if not debug_mode:
                     _close_window_safe("Binary")
                     _close_window_safe("Warped Grid")

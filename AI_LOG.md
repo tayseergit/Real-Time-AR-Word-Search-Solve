@@ -15,6 +15,15 @@
   and settings in a CSV file.
 - AI assistance: added an option to load the most recently saved manual T1
   settings when starting the live camera test.
+- AI assistance (completion pass): extended `ar_wordsearch/experiments.py` to
+  measure filter impact on T3 OCR accuracy and word search, compare Otsu vs
+  Adaptive thresholding under synthetic uneven lighting/shadow (with a saved
+  side-by-side visual proof `results/t1/otsu_vs_adaptive_uneven.png`), run a
+  synthetic Motion Blur length sweep (1..17 px), skip `*_solution` images in
+  batch mode, and export `results/t1/summary.json`. Added `tests/test_t1.py`
+  covering `VideoSource` (folder + video file), `Profiler`, all filters and
+  thresholds, uneven lighting ablation, root `words.txt`, and full 1280x720
+  webcam default (`--square` made optional in `ar_wordsearch/__main__.py`).
 
 ## T2
 
@@ -24,6 +33,10 @@
   consistent corner ordering, sub-pixel corner refinement (`cornerSubPix`),
   square-cell perspective warping with forward/inverse homographies, 8-neighbor
   cell mapping, and non-grid frame rejection.
+- AI assistance (benchmark pass): added `ar_wordsearch/eval_t2.py` to quantify
+  4-rotation detection, internal-line 9x9 grid detection, perspective tilt
+  accuracy, homography round-trip error, runtime, and non-grid rejection rate
+  in `results/t2/`.
 - Accepted: downscaled detection paired with full-resolution corner refinement
   and warping; CLI integration via `--level t2` and unit tests in
   `tests/test_grid.py`.
@@ -49,6 +62,9 @@
   wide-I penalty that hurt accuracy on bold O and serifed monospace I; also
   replaced slow per-template Python loop calls with mathematically identical
   vectorized NCC verified against `cv2.matchTemplate`.
+- AI assistance (snapshot hook): added `--snapshots` mode to
+  `ar_wordsearch/eval_t3.py` to evaluate detection, orientation, words found,
+  and OCR accuracy on live-captured printed-sheet snapshots.
 
 ## T4
 
@@ -86,3 +102,26 @@
 - Accepted: ROI-bounded inverse-homography warping + Porter-Duff overlay caching
   so full T1-T5 AR projection runs well above 15 FPS at 1280x720 with smooth
   pose stabilization and occlusion-aware line suppression over hands/pens.
+
+## T6
+
+- AI assistance: designed and implemented the optional pure-NumPy from-scratch
+  subpackage `ar_wordsearch/from_scratch/` with zero OpenCV/SciPy/ML imports:
+  `homography.py` (Hartley isotropic coordinate normalization, vectorized DLT
+  via SVD, degenerate collinear-triple rejection, and adaptive RANSAC with MSAC
+  tie-breaking and inlier refit), `warp.py` (fully vectorized inverse
+  perspective warping with bilinear interpolation and zero Python loops),
+  `template_matching.py` (dual-path `sliding_window_view` and FFT+integral-image
+  NCC matching `TM_CCOEFF_NORMED`/`TM_CCORR_NORMED` plus SSD), and
+  `morphology.py` (exact OpenCV-compatible structuring elements, vectorized
+  erosion/dilation/opening/closing, and run-based Two-Pass Union-Find Connected
+  Components Labeling with stats and centroids). Added `T6_THEORY.md`,
+  `ar_wordsearch/eval_t6.py`, and `tests/test_t6.py` (including an AST purity
+  and zero-loop verification test).
+- Accepted: kept `from_scratch/` strictly isolated from the real-time T1-T5
+  pipeline and verified exact/near-exact equivalence against OpenCV across
+  classic straight-line word-search puzzles (`example_1.png`, `example_2.jpg`,
+  and the 15x15 PDF puzzle). Updated `.gitignore` to ignore `__pycache__/`,
+  `*.py[cod]`, virtual environments, and `.vscode/powershell_history.txt`, and
+  untracked legacy cached `.pyc` files.
+
