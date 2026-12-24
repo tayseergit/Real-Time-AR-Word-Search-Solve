@@ -12,6 +12,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .arabic_render import draw_pil_text_bgr, has_arabic, measure_pil_text
 from .search import WORD_COLORS, WordSearchOutcome
 from .tracking import STATE_COLORS, TrackerState
 
@@ -384,6 +385,14 @@ def project_ar_overlay(
     return out
 
 
+def _measure_pill(text: str) -> tuple[int, int]:
+    """Measure pill content (width, height) supporting both ASCII and shaped RTL Arabic."""
+    if has_arabic(text):
+        return measure_pil_text(text, font_size=15, bold=False)
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+    return int(tw), int(th)
+
+
 def _draw_pill(
     canvas: np.ndarray,
     text: str,
@@ -394,14 +403,27 @@ def _draw_pill(
     text_bgr: tuple[int, int, int] = (255, 255, 255),
 ) -> int:
     """Draw a compact rounded-style badge and return its total width."""
+    pad_x = 8
+    pad_y = 5
+    if has_arabic(text):
+        tw, th = measure_pil_text(text, font_size=15, bold=False)
+        bw = tw + 2 * pad_x
+        bh = max(21, th + 2 * pad_y)
+        cv2.rectangle(canvas, (x, y), (x + bw, y + bh), fill_bgr, -1)
+        if border_bgr is not None:
+            cv2.rectangle(canvas, (x, y), (x + bw, y + bh), border_bgr, 1, cv2.LINE_AA)
+        draw_pil_text_bgr(
+            canvas, text, (x + bw // 2, y + bh // 2), text_bgr,
+            font_size=15, bold=False, anchor_center=True,
+        )
+        return bw
+
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 0.45
     thickness = 1
     (tw, th), _ = cv2.getTextSize(text, font, scale, thickness)
-    pad_x = 8
-    pad_y = 5
     bw = tw + 2 * pad_x
-    bh = th + 2 * pad_y
+    bh = max(21, th + 2 * pad_y)
     cv2.rectangle(canvas, (x, y), (x + bw, y + bh), fill_bgr, -1)
     if border_bgr is not None:
         cv2.rectangle(canvas, (x, y), (x + bw, y + bh), border_bgr, 1, cv2.LINE_AA)
@@ -452,7 +474,7 @@ def draw_status_bar(
         rows_out: list[list[tuple[str, tuple[int, int, int], Optional[tuple[int, int, int]], int]]] = [[]]
         cx = start_x
         for label, fill, border in items:
-            (tw, _), _ = cv2.getTextSize(label, font, 0.45, 1)
+            tw, _ = _measure_pill(label)
             pw = tw + 16
             if cx > start_x and cx + pw + 8 > max_x:
                 rows_out.append([])

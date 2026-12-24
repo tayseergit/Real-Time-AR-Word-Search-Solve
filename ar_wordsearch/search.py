@@ -7,6 +7,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .arabic_render import draw_pil_text_bgr, has_arabic, normalize_arabic_word
 from .grid import GridDetectionResult
 from .ocr import GridReadResult, TemplateBank, read_grid
 
@@ -97,13 +98,21 @@ class OrientationSearchResult:
     mean_match_score: float
 
 
-def load_words(path: Path) -> list[str]:
-    """Load target words from a text file (one word per line, uppercased)."""
+def load_words(path: Path, lang: str = "auto") -> list[str]:
+    """Load target words from a UTF-8 text file (one word per line).
+
+    Supports English ASCII words and Arabic UTF-8 words (normalized to the 28-letter
+    isolated alphabet).
+    """
     text = Path(path).read_text(encoding="utf-8")
+    use_arabic = (lang == "ar") or (lang == "auto" and has_arabic(text))
     words: list[str] = []
     seen: set[str] = set()
     for line in text.splitlines():
-        word = "".join(ch for ch in line.strip().upper() if ch.isalpha())
+        if use_arabic:
+            word = normalize_arabic_word(line)
+        else:
+            word = "".join(ch for ch in line.strip().upper() if ch.isascii() and ch.isalpha())
         if word and word not in seen:
             words.append(word)
             seen.add(word)
@@ -426,13 +435,24 @@ def solve_grid_with_orientation(
             else:
                 r_rows, r_cols = grid.rows, grid.cols
 
-        grid_read = read_grid(
-            rot_bin,
-            r_rows,
-            r_cols,
-            bank,
-            use_secondary_features=use_secondary_features,
-        )
+        if getattr(bank, "lang", "en") == "ar":
+            from .arabic_ocr import read_arabic_grid
+
+            grid_read = read_arabic_grid(
+                rot_bin,
+                r_rows,
+                r_cols,
+                bank,
+                use_secondary_features=use_secondary_features,
+            )
+        else:
+            grid_read = read_grid(
+                rot_bin,
+                r_rows,
+                r_cols,
+                bank,
+                use_secondary_features=use_secondary_features,
+            )
         outcomes = search_words(grid_read, words, allow_tolerant=True)
         exact_count = sum(1 for o in outcomes.values() if o.status == "exact")
         found_count = sum(1 for o in outcomes.values() if o.found)
@@ -533,16 +553,22 @@ def draw_t3_warped(
             is_low = pred.confidence < 0.72 or pred.margin < 0.08
             border_color = (0, 140, 255) if is_low else (180, 180, 180)
             cv2.rectangle(vis, (x0, y0), (x1, y1), border_color, 2 if is_low else 1)
-            cv2.putText(
-                vis,
-                pred.letter,
-                (x0 + 4, y0 + 14),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (0, 100, 255) if is_low else (0, 140, 0),
-                1,
-                cv2.LINE_AA,
-            )
+            letter_color = (0, 100, 255) if is_low else (0, 140, 0)
+            if has_arabic(pred.letter):
+                draw_pil_text_bgr(
+                    vis, pred.letter, (x0 + 3, y0 + 1), letter_color, font_size=13
+                )
+            else:
+                cv2.putText(
+                    vis,
+                    pred.letter,
+                    (x0 + 4, y0 + 14),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    letter_color,
+                    1,
+                    cv2.LINE_AA,
+                )
 
     # 3. Compact multi-line status footer with word badges (wraps cleanly on narrow grids)
     header = (
@@ -581,9 +607,14 @@ def draw_t3_warped(
     for row_idx, row_badges in enumerate(badge_rows):
         y_cursor = 42 + row_idx * 22
         for label, color, x_pos in row_badges:
-            cv2.putText(
-                footer, label, (x_pos, y_cursor),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA
-            )
+            if has_arabic(label):
+                draw_pil_text_bgr(
+                    footer, label, (x_pos, y_cursor - 12), color, font_size=13
+                )
+            else:
+                cv2.putText(
+                    footer, label, (x_pos, y_cursor),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA
+                )
 
     return cv2.vconcat((vis, footer))

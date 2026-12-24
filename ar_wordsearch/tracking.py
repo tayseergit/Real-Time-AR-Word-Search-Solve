@@ -605,9 +605,16 @@ class GridTracker:
                 else:
                     r_rows, r_cols = grid.rows, grid.cols
 
-            grid_read = read_grid(
-                rot_bin, r_rows, r_cols, self.bank, use_secondary_features=True
-            )
+            if getattr(self.bank, "lang", "en") == "ar":
+                from .arabic_ocr import read_arabic_grid
+
+                grid_read = read_arabic_grid(
+                    rot_bin, r_rows, r_cols, self.bank, use_secondary_features=True
+                )
+            else:
+                grid_read = read_grid(
+                    rot_bin, r_rows, r_cols, self.bank, use_secondary_features=True
+                )
             self._voter.add(grid_read)
             voted_read = self._voter.result()
             voted_letters = tuple(voted_read.letters)

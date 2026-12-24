@@ -141,5 +141,25 @@
 - Accepted: zero ML/DL/external OCR; verified 16x16 + 10-word search fits well
   within a single 30 FPS frame budget and full T1-T5 AR Polyline tracking runs
   above 15 FPS at 1280x720.
+## B1
+
+- AI assistance: implemented optional bonus task B1 (Arabic Letters Support) on
+  branch `b1-arabic-support` using classical CV + Pillow (approved by the
+  professor for rendering Arabic templates, sample grids, and RTL UI labels):
+  `ar_wordsearch/arabic_render.py` (UTF-8 normalization to the 28 isolated
+  Arabic letters, pure-Python Presentation Forms-B contextual shaper + RTL
+  reordering for Pillow without libraqm, and printable puzzle sheet generator),
+  `ar_wordsearch/arabic_ocr.py` (Step 1: Connected Components separation of
+  body vs dots with dot-safe area threshold, Kaf inner-mark handling, merged
+  double-dot bar counting, and vertical above/below classification; Step 2:
+  multi-font body-only NCC template bank across 6 Windows Arabic fonts +
+  decisive dot count/position scoring), minimal backward-compatible Arabic
+  dispatch hooks in `search.py`, `tracking.py`, `ar_overlay.py`, and
+  `__main__.py` (`--lang auto|en|ar`), `ar_wordsearch/eval_b1.py`, and
+  `tests/test_b1.py`.
+- Accepted: zero ML/DL/external OCR; full T2-T5 integration including 4-rotation
+  RTL 8-direction search, 28x28 Arabic vs English confusion matrices, minimum
+  cell size sweep for dots, and honest dot-loss error reporting under blur and
+  low resolution.
 
 

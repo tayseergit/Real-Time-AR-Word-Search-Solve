@@ -14,6 +14,8 @@ from .ar_overlay import (
     draw_status_bar,
     project_ar_overlay,
 )
+from .arabic_ocr import ArabicTemplateBank
+from .arabic_render import has_arabic
 from .debug import PreprocessControls
 from .free_path import solve_grid_free_path_with_orientation
 from .grid import detect_grid, draw_grid_overlay, draw_warped_grid
@@ -71,6 +73,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", default="0",
                         help="camera index, video file or image folder")
     parser.add_argument("--words", help="path to words text file (used in t3+)")
+    parser.add_argument("--lang", choices=("auto", "en", "ar"), default="auto",
+                        help="puzzle alphabet language (auto-detected from words file by default)")
     parser.add_argument("--level", choices=("t1", "t2", "t3", "t4", "t5"), default="t5",
                         help="last processing stage to run (default: t5)")
     parser.add_argument("--mode", choices=("classic", "wasla"), default="classic",
@@ -106,22 +110,29 @@ def main():
     profiler = Profiler()
     debug_mode = args.debug
     controls = PreprocessControls(settings) if args.debug else None
-    template_bank = TemplateBank() if args.level in ("t3", "t4", "t5") else None
     words = []
     if args.level in ("t3", "t4", "t5"):
         if args.words is not None:
             words_path = Path(args.words)
             if not words_path.is_file():
                 parser.error(f"Words file not found: {args.words}")
-            words = load_words(words_path)
+            words = load_words(words_path, lang=args.lang)
             print(f"Loaded {len(words)} words from {words_path}")
         else:
             default_words = Path("data/words.txt")
             if default_words.is_file():
-                words = load_words(default_words)
+                words = load_words(default_words, lang=args.lang)
                 print(f"Loaded {len(words)} words from {default_words}")
             else:
                 print(f"Warning: default words file not found ({default_words}); running OCR without word list.")
+
+    active_lang = args.lang
+    if active_lang == "auto":
+        active_lang = "ar" if any(has_arabic(w) for w in words) else "en"
+    template_bank = None
+    if args.level in ("t3", "t4", "t5"):
+        template_bank = ArabicTemplateBank() if active_lang == "ar" else TemplateBank()
+        print(f"Language mode: {active_lang}")
 
     tracker = None
     smoother = None
@@ -306,6 +317,9 @@ def main():
                             cv2.imshow("Warped Grid", draw_warped_grid(grid))
                         elif args.level in ("t3", "t4") and grid is not None and t3_result is not None:
                             cv2.imshow("Warped Grid", draw_t3_warped(grid, t3_result, path_index=path_index))
+
+                if single_image and frame is not None and not paused:
+                    paused = True
 
                 if single_image and frame is not None and not paused:
                     paused = True
