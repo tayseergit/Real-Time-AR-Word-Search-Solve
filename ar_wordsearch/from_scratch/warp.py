@@ -55,7 +55,7 @@ def warp_perspective_bilinear(
 
     H_inv = np.linalg.inv(H64)
 
-    # Pure 1D broadcasting over destination coordinates (zero pixel loops)
+    # Pure 1D broadcasting over destination coordinates 
     xs = np.arange(out_w, dtype=np.float64)[None, :]  # (1, out_w)
     ys = np.arange(out_h, dtype=np.float64)[:, None]  # (out_h, 1)
 

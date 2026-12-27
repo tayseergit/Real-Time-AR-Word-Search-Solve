@@ -23,3 +23,4 @@ env/
 .vscode/powershell_history.txt
 .DS_Store
 Thumbs.db
+.vscode/settings.json
